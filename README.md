@@ -306,8 +306,13 @@ of the run. Over thousands of tests that can exhaust Studio ("Not enough resourc
 "not enough memory", which also drops Rojo). With **`lunit.studio.reclaim.enabled`** (default on), the run cleans
 up as it goes:
 
-- **Threads.** After each test and its `afterEach`, threads the test started (through `task.spawn`/`defer`/
-  `delay` or `coroutine`) that are still alive are cancelled.
+- **Threads** (`lunit.studio.reclaim.threads`, default `on`). After each test and its `afterEach`, threads it
+  started (through `task.spawn`/`defer`/`delay` or `coroutine`) that are still alive are reported. One is
+  cancelled only when the test module's own code created it. A thread a library created on the test's behalf,
+  such as the scheduler `@rbxts/react-roblox` starts on the first mount, keeps running, so later tests still
+  render. It is cancelled when its module leaves the require cache with the test module that loaded it, and
+  never when the module is shared. `report` cancels nothing; `off` stops tracking threads. Module, render-step
+  and instance reclaim are unaffected by this setting.
 - **Render steps.** Render steps a test bound through RunService as `@rbxts/services` hands it out, and never
   unbound, are unbound. (`game:GetService("RunService")` called directly is not tracked.)
 - **Instances.** New children of Workspace, StarterGui, ReplicatedStorage, ServerStorage, Lighting, SoundService
@@ -320,7 +325,9 @@ up as it goes:
 
 Each test that left something behind gets one line naming it and what was left, for example
 `[lunit] LEAK InventoryTests > dropsItem: 1 thread(s) still alive, cancelled (at Inventory.test:42)`, and the
-run ends with a count. **`lunit.studio.reclaim.failOnLeak`** fails such a test instead. Memory is logged every
+run ends with a count. A thread another module started reads `left running (started by <module>, not this
+test's code; at ...)`. **`lunit.studio.reclaim.failOnLeak`** fails such a test instead, but not for a thread
+another module started. Memory is logged every
 **`lunit.studio.memoryLogEveryTests`** tests (default 500), and after any test module where the Lua heap grew by
 25 MB or more, so you can see where it climbs.
 

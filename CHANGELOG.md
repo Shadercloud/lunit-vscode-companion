@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.1
+
+### Fixed
+
+- **Live-sync thread reclaim no longer breaks React tests.** Reclaim cancelled every thread a test started,
+  including the scheduler `@rbxts/react-roblox` starts on the first mount. Every later mount in the run then
+  never rendered ("X never mounted"). Each thread is now attributed to the module whose code created it. At a
+  test's end, only threads the test module's own code created are cancelled. Others are reported as `left
+  running (started by <module>, not this test's code)` and keep running. They are cancelled when that module
+  leaves the require cache with the test module that loaded it, and never when it is shared.
+  `lunit.studio.reclaim.failOnLeak` no longer fails a test for a thread another module started.
+
+### Added
+
+- **`lunit.studio.reclaim.threads`** (`on`, the default; `report`; `off`). Stops thread cancelling, or thread
+  tracking, without turning off module, render-step and instance reclaim.
+
 ## 0.12.0
 
 Long live-sync Studio runs reclaim what finished tests leave behind, and report it, instead of running Studio

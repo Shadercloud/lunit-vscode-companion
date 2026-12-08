@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { instancePolicy } from './liveSyncScriptTemplate';
+import { instancePolicy, threadPolicy } from './liveSyncScriptTemplate';
 
 /**
  * Deliberately free of any `vscode` import: this module (and everything the
@@ -110,6 +110,8 @@ export interface LunitConfig {
 			enabled: boolean;
 			/** With `enabled`: drop finished test modules from the require cache (fresh module state per test module). */
 			modules: boolean;
+			/** With `enabled`: cancel the leftover threads the test module's own code started ("on"), only report them, or ignore them. */
+			threads: 'on' | 'report' | 'off';
 			instances: 'destroy' | 'report' | 'off';
 			failOnLeak: boolean;
 		};
@@ -234,6 +236,7 @@ export function buildConfig(root: string, storageDir: string, get: SettingReader
 			reclaim: {
 				enabled: get<boolean>('studio.reclaim.enabled', true) !== false,
 				modules: get<boolean>('studio.reclaim.modules', true) !== false,
+				threads: threadPolicy(get<unknown>('studio.reclaim.threads', 'on')),
 				instances: instancePolicy(get<unknown>('studio.reclaim.instances', 'report')),
 				failOnLeak: get<boolean>('studio.reclaim.failOnLeak', false) === true,
 			},

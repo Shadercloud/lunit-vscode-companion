@@ -5,6 +5,11 @@
 --   args[1]: job with every reclaim on, instances "destroy", memory every 2 tests
 --   args[2]: job with every reclaim on, instances "report", failOnLeak
 --   args[3]: job with reclaim off (the job as it was before reclaiming)
+--   args[4]: job with every reclaim on but threads "report"
+-- Threads: only the ones a test module's own code started are cancelled when
+-- a test ends. A scheduler a library starts on first use (React's) runs on:
+-- cancelled when the module that loaded it leaves the cache, never when the
+-- library is shared.
 local fs = require('@lune/fs')
 local luau = require('@lune/luau')
 local roblox = require('@lune/roblox')
@@ -56,7 +61,64 @@ return { TestRunner = { fromClasses = function(self, classes)
 	end }
 end } }
 ]])
-node('ModuleScript', 'lunitShared', scope, 'HARNESS.sharedLoads += 1\nreturn {}')
+node('ModuleScript', 'lunitShared', scope, [[
+HARNESS.sharedLoads += 1
+local loop
+return { startLoop = function()
+	if loop then return end
+	loop = task.spawn(function()
+		while true do
+			HARNESS.sharedTicks += 1
+			task.wait(0.01)
+		end
+	end)
+end }
+]])
+-- Like React's scheduler: one thread, started by the first mount, renders
+-- every later mount too.
+node('ModuleScript', 'reactLike', rs, [[
+local queue, scheduler = {}, nil
+return { mount = function(name)
+	local root = { name = name, mounted = false }
+	table.insert(queue, root)
+	if scheduler == nil then
+		scheduler = task.spawn(function()
+			while true do
+				for _, pending in queue do pending.mounted = true end
+				table.clear(queue)
+				task.wait(0.01)
+			end
+		end)
+	end
+	return root
+end }
+]])
+node('ModuleScript', 'react.test', rs, [[
+local TS = require(script.Parent:FindFirstChild("RuntimeLib"))
+local React = TS.import(script, script.Parent, "reactLike")
+local shared = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts"), "lunitShared")
+local Mounts = setmetatable({}, { __tostring = function() return "Mounts" end })
+local function test(name) return { name = name, options = { isTest = true } } end
+Mounts["lunit:method:test"] = {
+	a_mount_one = test("a_mount_one"), b_mount_two = test("b_mount_two"),
+	c_shared = test("c_shared"), d_shared_runs = test("d_shared_runs"),
+}
+local function mounts(name)
+	local root = React.mount(name)
+	local begin = os.clock()
+	while not root.mounted and os.clock() - begin < 0.5 do task.wait(0.01) end
+	assert(root.mounted, name .. " never mounted")
+end
+function Mounts.a_mount_one() mounts("One") end
+function Mounts.b_mount_two() mounts("Two") end
+function Mounts.c_shared() shared.startLoop() end
+function Mounts.d_shared_runs()
+	local before = HARNESS.sharedTicks
+	task.wait(0.05)
+	assert(HARNESS.sharedTicks > before, "a loop a shared module started must keep running")
+end
+return Mounts
+]])
 -- @rbxts/services, as published: caches each service on first lookup.
 node('ModuleScript', 'services', scope, [[
 return setmetatable({}, { __index = function(self, name)
@@ -141,7 +203,7 @@ function StateB.sees() end
 return StateB
 ]])
 
-local HARNESS = { ticks = 0, cacheLoads = 0, sharedLoads = 0, maxItems = 0 }
+local HARNESS = { ticks = 0, cacheLoads = 0, sharedLoads = 0, maxItems = 0, sharedTicks = 0 }
 local bound = {}
 local RunService = {}
 function RunService:BindToRenderStep(name, _priority, fn) bound[name] = fn end
@@ -187,7 +249,7 @@ local function results(output)
 end
 
 local function reset()
-	HARNESS.ticks, HARNESS.cacheLoads, HARNESS.sharedLoads, HARNESS.maxItems = 0, 0, 0, 0
+	HARNESS.ticks, HARNESS.cacheLoads, HARNESS.sharedLoads, HARNESS.maxItems, HARNESS.sharedTicks = 0, 0, 0, 0, 0
 	table.clear(bound)
 	for _, container in { workspace, lighting, rs } do
 		for _, name in { 'Ball', 'FromLoad', 'Synced' } do
@@ -224,7 +286,7 @@ end
 -- 1. Everything reclaimed, instances destroyed.
 do
 	local output, byLabel = run(process.args[1])
-	for _, label in { 'a_thread', 'b_render', 'c_instance', 'd_clean', 'e_script', 'only', 'sees' } do
+	for _, label in { 'a_thread', 'b_render', 'c_instance', 'd_clean', 'e_script', 'only', 'sees', 'a_mount_one', 'b_mount_two', 'c_shared', 'd_shared_runs' } do
 		assert(byLabel[label] and byLabel[label].status == 'passed', label .. ' must pass: ' .. tostring(byLabel[label] and byLabel[label].message))
 	end
 	-- Threads: the loop is cancelled once the test ends, and named.
@@ -245,7 +307,18 @@ do
 	-- (Studio names it ReplicatedStorage.moduleLeak.test; this harness's game is a Folder.)
 	has(output, 'ReplicatedStorage.moduleLeak.test (module load, BeforeAll or AfterAll): 1 instance(s) in Lighting: Folder "FromLoad" (destroyed)')
 	assert(lighting:FindFirstChild('FromLoad') == nil)
-	has(output, '[lunit] leaks: 4 test(s) and 1 test module(s) left something behind: 1 thread(s), 1 render step(s), 3 instance(s).')
+	-- A scheduler another module started: reported, left running for the next
+	-- mount, and cancelled with the module that only this test module loaded.
+	has(output, '[lunit] LEAK Mounts > a_mount_one: 1 thread(s) still alive, left running (started by ')
+	has(output, 'reactLike, not this test\'s code; at ')
+	lacks(output, 'LEAK Mounts > b_mount_two')
+	has(output, 'react.test (module load, BeforeAll or AfterAll): 1 thread(s) started by ')
+	has(output, 'reactLike (leaving the require cache) still alive, cancelled (at ')
+	-- A loop a shared module started is never cancelled.
+	has(output, '[lunit] LEAK Mounts > c_shared: 1 thread(s) still alive, left running (started by ')
+	has(output, 'lunitShared, not this test\'s code; at ')
+	lacks(output, 'lunitShared (leaving the require cache)')
+	has(output, '[lunit] leaks: 6 test(s) and 2 test module(s) left something behind: 3 thread(s), 1 render step(s), 3 instance(s).')
 	-- Modules: the helper only test modules loaded is fresh for the next one;
 	-- the one Lunit loaded first stays shared.
 	assert(HARNESS.cacheLoads == 2, 'a finished module\'s helpers must be reloaded, got ' .. HARNESS.cacheLoads)
@@ -267,6 +340,10 @@ do
 	local leaked = byLabel.a_thread
 	assert(leaked.status == 'failed' and leaked.message:find('left something behind (lunit.studio.reclaim.failOnLeak): 1 thread(s) still alive', 1, true), tostring(leaked.message))
 	assert(byLabel.d_clean.status == 'passed', 'a clean test still passes')
+	-- A thread another module started is not the test's leak to fix.
+	assert(byLabel.a_mount_one.status == 'passed' and byLabel.c_shared.status == 'passed',
+		'failOnLeak must not fail a test for a thread a library started: ' .. tostring(byLabel.a_mount_one.message))
+	assert(byLabel.b_mount_two.status == 'passed', tostring(byLabel.b_mount_two.message))
 	lacks(output, '[lunit] memory')
 	print('reclaim (report, failOnLeak) checks passed')
 end
@@ -281,7 +358,22 @@ do
 	assert(bound.LeakyStep ~= nil, 'with reclaim off, render steps are not touched')
 	assert(workspace:FindFirstChild('Ball') ~= nil, 'with reclaim off, instances are not touched')
 	assert(HARNESS.cacheLoads == 1 and HARNESS.maxItems == 2, 'with reclaim off, modules stay cached for the whole run')
+	assert(byLabel.b_mount_two.status == 'passed')
 	print('reclaim off checks passed')
+end
+
+-- 4. Threads only reported: nothing cancelled; modules and instances are
+-- still reclaimed.
+do
+	local output, byLabel = run(process.args[4])
+	for _, label in { 'a_thread', 'a_mount_one', 'b_mount_two', 'd_shared_runs' } do
+		assert(byLabel[label].status == 'passed', label .. ': ' .. tostring(byLabel[label].message))
+	end
+	has(output, '[lunit] LEAK Leaky > a_thread: 1 thread(s) still alive, left running (lunit.studio.reclaim.threads is report; at ReplicatedStorage.leaky.test:')
+	lacks(output, 'cancelled')
+	has(output, 'Part "Ball" (destroyed)')
+	assert(HARNESS.cacheLoads == 2, 'module reclaim still runs with threads on report')
+	print('reclaim (threads report) checks passed')
 end
 print('Live-sync reclaim checks passed')
 process.exit(0)

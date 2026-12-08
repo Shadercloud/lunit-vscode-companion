@@ -539,7 +539,7 @@ async function runViaLiveSync(
 					selectedModules: job.modules,
 					strictModules: job.strict,
 					reclaim: config.studio.reclaim.enabled
-						? { modules: config.studio.reclaim.modules, threads: true, renderSteps: true, instances: config.studio.reclaim.instances, failOnLeak: config.studio.reclaim.failOnLeak }
+						? { modules: config.studio.reclaim.modules, threads: config.studio.reclaim.threads, renderSteps: true, instances: config.studio.reclaim.instances, failOnLeak: config.studio.reclaim.failOnLeak }
 						: undefined,
 					memoryLogEveryTests: config.studio.memoryLogEveryTests,
 				}),

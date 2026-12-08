@@ -231,8 +231,23 @@ inherits its creator's guard, and the guard now keeps a weak set of them. The
 test's `onTestEnd` hook runs after Lunit has run `afterEach`, so anything still
 owned there was left behind.
 
-- **Threads.** Alive threads in the guard's set are cancelled; the LEAK line
-  names where the first two were suspended.
+- **Threads** (`lunit.studio.reclaim.threads`). When a shim adopts a thread
+  it also records the module that created it: the innermost frame on the
+  creating stack whose chunk is a snapshot module (each module is compiled
+  under its own chunk name). A test calling into React, which spawns its
+  scheduler, makes React the creator, not the test. At test end, under `on`,
+  alive threads the test module itself created are cancelled. The others are
+  reported as `left running (started by <module>, not this test's code)` and
+  keep running, since a later test in the module may need them (React's
+  scheduler renders every later mount). Threads with no snapshot frame are
+  left running too. At module end, alive threads created by any module
+  leaving the require cache (the test module and the evictable set below,
+  or just the test module when module reclaim is off) are cancelled, because
+  nothing can reach those modules again. Threads a retained, shared module
+  created are never cancelled before the run ends. Under `report` nothing is
+  cancelled. Under `off` threads are not tracked. `failOnLeak` ignores threads
+  another module created. The LEAK line names where the first two were
+  suspended.
 - **Render steps.** When `@rbxts/services` loads, the job hooks its lazy
   `__index` so `Services.RunService` is a proxy: `BindToRenderStep` records the
   name with the binding test's guard (or the running test module),

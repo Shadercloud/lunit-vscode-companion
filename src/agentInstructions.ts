@@ -138,7 +138,9 @@ ${cliCommand(cliLauncherPath, '--studio')}
 - A \`[lunit] LEAK <Class> > <test>: ...\` line means that test left a thread,
   a render step or an instance behind (the runner cleaned it up). Fix it at
   the source: stop the thread, unbind the render step, destroy the instance
-  in teardown.
+  in teardown. "left running (started by <module>, not this test's code)"
+  is a thread a library started (React's scheduler, for one): it is expected
+  and needs no fix in the test.
 - If a Studio run is refused because another live-sync run is executing, and
   no run of yours is in progress, \`... --cancel\` releases it at once. Never
   ask for a VS Code reload or a Studio restart for that.

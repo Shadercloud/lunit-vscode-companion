@@ -36,8 +36,13 @@ export interface LiveSyncJobOptions {
 export interface ReclaimOptions {
 	/** Drop each finished test module, and the modules only it loaded, from the require cache. */
 	modules: boolean;
-	/** Cancel threads a test started that are still alive once it (and its afterEach) ended. */
-	threads: boolean;
+	/**
+	 * Threads still alive once a test (and its afterEach) ended. "on": cancel the ones
+	 * the test module's own code started, and at the end of the module the ones started
+	 * by modules leaving the require cache with it; report the rest, left running.
+	 * "report": report them all, cancel none. "off": neither.
+	 */
+	threads: 'on' | 'report' | 'off';
 	/** Unbind render steps a test bound through @rbxts/services' RunService and never unbound. */
 	renderSteps: boolean;
 	/** New children of Workspace and the other services: destroy them, only report them, or ignore them. */
@@ -49,6 +54,13 @@ export interface ReclaimOptions {
 /** The ReclaimOptions a setting value resolves to; anything unknown is "report". */
 export function instancePolicy(value: unknown): ReclaimOptions['instances'] {
 	return value === 'destroy' || value === 'off' ? value : 'report';
+}
+
+/** The thread policy a setting value resolves to; anything unknown is "on" (true/false from older settings: on/off). */
+export function threadPolicy(value: unknown): ReclaimOptions['threads'] {
+	if (value === 'report' || value === 'off') return value;
+	if (value === false) return 'off';
+	return 'on';
 }
 
 /** The ModuleScript name a test file compiles to: its basename without the source extension. */
@@ -86,7 +98,7 @@ local SELECTED_MODULES = ${selected}
 local STRICT_MODULES = ${options.strictModules ? 'true' : 'false'}
 -- What finished tests leave behind is reclaimed (see docs/live-sync.md):
 local RECLAIM_MODULES = ${options.reclaim?.modules ? 'true' : 'false'}
-local RECLAIM_THREADS = ${options.reclaim?.threads ? 'true' : 'false'}
+local THREAD_POLICY = ${luauString(options.reclaim ? threadPolicy(options.reclaim.threads) : 'off')}
 local RECLAIM_RENDER_STEPS = ${options.reclaim?.renderSteps ? 'true' : 'false'}
 local INSTANCE_POLICY = ${luauString(options.reclaim?.instances ?? 'off')}
 local FAIL_ON_LEAK = ${options.reclaim?.failOnLeak ? 'true' : 'false'}
@@ -129,6 +141,13 @@ local threads = setmetatable({}, { __mode = "k" })
 -- importedBy: module -> the modules that import it. boundRenderSteps: render
 -- step name -> who bound it. currentModuleRecord: the test module running.
 local importedBy, boundRenderSteps, currentModuleRecord = {}, {}, nil
+-- Which snapshot module's code created a thread (THREAD_POLICY): chunk name
+-- -> module, and thread -> module. Only a thread the test module's own code
+-- (or a module leaving the cache with it) started is ever cancelled: a
+-- scheduler a shared library starts on first use (React's) must keep running.
+local chunkModules = {}
+local threadCreator = setmetatable({}, { __mode = "k" })
+local reportedThreads = setmetatable({}, { __mode = "k" })
 -- Which running test owns a thread: set for each test's own thread (see
 -- runGuardedTest) and inherited by every thread created from one through the
 -- task/coroutine shims. A test that times out takes its threads with it, and
@@ -266,6 +285,8 @@ local function cleanup()
 	end
 	table.clear(threads)
 	table.clear(threadGuard)
+	table.clear(threadCreator)
+	table.clear(chunkModules)
 	root:Destroy()
 	owner.root = nil
 	table.clear(copies)
@@ -294,15 +315,31 @@ owner.cleanup = cleanup
 -- suspended when arguments are passed ("cannot defer non-suspended coroutine
 -- with arguments"): the resume is relayed until the thread has yielded, which
 -- is what code deferring its own thread (then yielding) relies on.
+-- The innermost frame on the creating stack that is a snapshot module's code:
+-- a test calling into React, which spawns its scheduler, makes React the
+-- creator, not the test.
+local function creatingModule()
+	for level = 2, 64 do
+		local ok, source = pcall(debug.info, level, "s")
+		if not ok or type(source) ~= "string" then break end
+		local name = source:match('^%[string "(.-)"%]$') or (source:gsub("^[=@]", ""))
+		local module = chunkModules[name]
+		if module then return module end
+	end
+	return nil
+end
 local function adopt(thread)
 	threads[thread] = true
 	if threadGuard[thread] == nil then
 		threadGuard[thread] = threadGuard[coroutine.running()]
 	end
-	-- The test's own threads, so the ones still alive when it ends can be
-	-- cancelled (RECLAIM_THREADS).
-	local guard = threadGuard[thread]
-	if guard and guard.threads then guard.threads[thread] = true end
+	-- The test's threads, so the ones still alive when it ends are reported
+	-- (and, by THREAD_POLICY, cancelled), with the module that created them.
+	if THREAD_POLICY ~= "off" then
+		if threadCreator[thread] == nil then threadCreator[thread] = creatingModule() or false end
+		local guard = threadGuard[thread]
+		if guard and guard.threads then guard.threads[thread] = true end
+	end
 	return thread
 end
 -- An error raised in a shim fails the test that owns the calling thread, with
@@ -488,8 +525,10 @@ isolatedRequire = function(target, importer)
 	table.insert(loadOrder, module)
 	if RECLAIM_MODULES and currentModuleRecord then table.insert(currentModuleRecord.loaded, module) end
 	local ok, value = pcall(function()
-		local fn, err = loadstring(sources[module], "=" .. module:GetFullName())
+		local chunkName = module:GetFullName()
+		local fn, err = loadstring(sources[module], "=" .. chunkName)
 		if not fn then error(err) end
+		chunkModules[chunkName] = module
 		local env = setmetatable({
 			script = module, require = function(target)
 				return isolatedRequire(type(target) == "string" and resolvePath(module, target) or target, module)
@@ -652,20 +691,73 @@ local function sweepInstances(before, leaks)
 		end
 	end
 end
-local function sweepThreads(set, leaks)
-	if not RECLAIM_THREADS or set == nil then return end
-	local alive, where = 0, {}
+local function creatorNames(creators)
+	local names = {}
+	for module in creators do
+		if #names < 3 then table.insert(names, module and displayName(module) or "unknown code") end
+	end
+	return table.concat(names, ", ")
+end
+-- At a test's end: cancel (THREAD_POLICY "on") the alive threads the test
+-- module's own code started; report the others and leave them running. One a
+-- module loaded only by this test module started is cancelled when the module
+-- ends and that module leaves the cache (cancelModuleThreads).
+local function sweepThreads(set, testModule, leaks, notes)
+	if THREAD_POLICY == "off" or set == nil then return end
+	local cancelled, where = 0, {}
+	local kept, keptWhere, keptBy = 0, {}, {}
 	for thread in set do
 		if thread ~= coroutine.running() and coroutine.status(thread) ~= "dead" then
-			alive += 1
-			if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
-			pcall(task.cancel, thread)
+			local creator = threadCreator[thread]
+			reportedThreads[thread] = true
+			if THREAD_POLICY == "on" and creator ~= nil and creator == testModule then
+				cancelled += 1
+				if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
+				pcall(task.cancel, thread)
+			else
+				kept += 1
+				if #keptWhere < 2 then table.insert(keptWhere, yieldedAt(debug.traceback(thread))) end
+				keptBy[creator or false] = true
+			end
 		end
 	end
 	table.clear(set)
-	if alive > 0 then
-		leakTotals.threads += alive
-		table.insert(leaks, alive .. " thread(s) still alive, cancelled (at " .. table.concat(where, "; ") .. ")")
+	if cancelled > 0 then
+		leakTotals.threads += cancelled
+		table.insert(leaks, cancelled .. " thread(s) still alive, cancelled (at " .. table.concat(where, "; ") .. ")")
+	end
+	if kept > 0 then
+		leakTotals.threads += kept
+		local own = THREAD_POLICY == "report" and keptBy[testModule]
+		local why = THREAD_POLICY == "on" and "started by " .. creatorNames(keptBy) .. ", not this test's code"
+			or "lunit.studio.reclaim.threads is report"
+		-- Threads another module started are not the test's to fix: reported,
+		-- but never what failOnLeak fails it for.
+		table.insert(own and leaks or notes, kept .. " thread(s) still alive, left running (" .. why .. "; at " .. table.concat(keptWhere, "; ") .. ")")
+	end
+end
+-- At a test module's end (THREAD_POLICY "on"): cancel every alive thread
+-- that the module, or a module leaving the require cache with it, started.
+-- Nothing can reach those modules again, so nothing needs their threads.
+local function cancelModuleThreads(creators, leaks)
+	if THREAD_POLICY ~= "on" then return end
+	local count, fresh, where, by = 0, 0, {}, {}
+	for thread in threads do
+		local creator = threadCreator[thread]
+		if creator and creators[creator] and thread ~= coroutine.running() and thread ~= watchdogThread
+			and coroutine.status(thread) ~= "dead" then
+			count += 1
+			if not reportedThreads[thread] then fresh += 1 end
+			if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
+			by[creator] = true
+			pcall(task.cancel, thread)
+			threads[thread] = nil
+		end
+	end
+	if count > 0 then
+		leakTotals.threads += fresh
+		table.insert(leaks, count .. " thread(s) started by " .. creatorNames(by)
+			.. " (leaving the require cache) still alive, cancelled (at " .. table.concat(where, "; ") .. ")")
 	end
 end
 -- Render steps bound through RunService as @rbxts/services hands it out,
@@ -763,7 +855,7 @@ end
 -- instances) can be collected. A module that something loaded earlier (and
 -- kept) also imports is kept, with everything it imports: dropping it would
 -- give later tests a second copy of it.
-local function evictModules(record)
+local function evictableModules(record)
 	local evictable = { [record.module] = true }
 	for _, module in record.loaded do evictable[module] = true end
 	local changed = true
@@ -779,6 +871,9 @@ local function evictModules(record)
 			end
 		end
 	end
+	return evictable
+end
+local function evictModules(evictable)
 	for module in evictable do
 		cache[module] = nil
 		importedBy[module] = nil
@@ -794,11 +889,15 @@ local function finishModule(record, original)
 	local leaks = {}
 	sweepRenderSteps(record, leaks)
 	sweepInstances(record.instances, leaks)
+	-- Without module reclaim nothing leaves the cache: only the test module's
+	-- own threads go.
+	local evictable = RECLAIM_MODULES and evictableModules(record) or { [record.module] = true }
+	cancelModuleThreads(evictable, leaks)
 	if #leaks > 0 then
 		leakTotals.modules += 1
 		log("LEAK " .. displayName(original) .. " (module load, BeforeAll or AfterAll): " .. table.concat(leaks, "; "))
 	end
-	if RECLAIM_MODULES then evictModules(record) end
+	if RECLAIM_MODULES then evictModules(evictable) end
 	if MEMORY_LOG_EVERY > 0 then
 		local heap = heapMb()
 		if heap and lastMemoryHeapMb and heap - lastMemoryHeapMb >= MEMORY_CLIMB_MB then
@@ -806,7 +905,7 @@ local function finishModule(record, original)
 		end
 	end
 end
-local function testHooks(className)
+local function testHooks(className, testModule)
 	local testStarted = os.clock()
 	local instancesBefore = nil
 	return {
@@ -823,20 +922,24 @@ local function testHooks(className)
 			local took = os.clock() - testStarted
 			owner.currentTest = nil
 			-- Runs after the test's afterEach: what is still here was left behind.
-			local leaks = {}
+			local leaks, notes = {}, {}
 			local guard = currentGuard
 			currentGuard = nil
 			if guard then
-				sweepThreads(guard.threads, leaks)
+				sweepThreads(guard.threads, testModule, leaks, notes)
 				sweepRenderSteps(guard, leaks)
 			end
 			if INSTANCE_POLICY ~= "off" then
 				sweepInstances(instancesBefore, leaks)
 				instancesBefore = nil
 			end
-			if #leaks > 0 then
+			if #leaks + #notes > 0 then
 				leakTotals.tests += 1
-				log("LEAK " .. className .. " > " .. tostring(label) .. ": " .. table.concat(leaks, "; "))
+				local all = table.clone(leaks)
+				table.move(notes, 1, #notes, #all + 1, all)
+				log("LEAK " .. className .. " > " .. tostring(label) .. ": " .. table.concat(all, "; "))
+			end
+			if #leaks > 0 then
 				if FAIL_ON_LEAK and type(testResult) == "table" and testResult.passed and not testResult.skipped then
 					testResult.passed = false
 					testResult.errorMessage = "left something behind (lunit.studio.reclaim.failOnLeak): " .. table.concat(leaks, "; ")
@@ -1065,7 +1168,7 @@ local ok, failure = xpcall(function()
 		local loaded, cls
 		local copy = copies[original]
 		local record = nil
-		if RECLAIM_MODULES or RECLAIM_RENDER_STEPS or INSTANCE_POLICY ~= "off" then
+		if RECLAIM_MODULES or RECLAIM_RENDER_STEPS or INSTANCE_POLICY ~= "off" or THREAD_POLICY == "on" then
 			record = { module = copy, loaded = {}, instances = INSTANCE_POLICY ~= "off" and snapshotContainers() or nil }
 			currentModuleRecord = record
 		end
@@ -1091,7 +1194,7 @@ local ok, failure = xpcall(function()
 				local executionStart = os.clock()
 				local remaining = DEADLINE_SECONDS - (os.clock() - started)
 				guardTests(cls)
-				local status, err = bounded(math.max(remaining, 0), lunitRunClass, lunit, cls, className, testHooks(className))
+				local status, err = bounded(math.max(remaining, 0), lunitRunClass, lunit, cls, className, testHooks(className, copy))
 				owner.currentTest = nil
 				executionSeconds += os.clock() - executionStart
 				if status == "timeout" then

@@ -106,7 +106,7 @@ test('--chunk-size (routing) overrides the setting, and an unchunked run sends o
 test('the reclaim settings reach the job, and turning them off builds the job as before', async t => {
  const defaults = workspace(t, {});
  const off = workspace(t, {'studio.reclaim.enabled': false, 'studio.memoryLogEveryTests': 0});
- const tuned = workspace(t, {'studio.reclaim.modules': false, 'studio.reclaim.instances': 'destroy', 'studio.reclaim.failOnLeak': true, 'studio.memoryLogEveryTests': 100});
+ const tuned = workspace(t, {'studio.reclaim.modules': false, 'studio.reclaim.threads': 'report', 'studio.reclaim.instances': 'destroy', 'studio.reclaim.failOnLeak': true, 'studio.memoryLogEveryTests': 100});
  const jobFor = async ({root, config}) => {
   const {bridge, serve} = await bridgeFixture(t);
   const run = runViaStudio(config, new CancelSource().token, () => {}, bridge, undefined, undefined, undefined, undefined, {runFiles: files(root)});
@@ -115,17 +115,27 @@ test('the reclaim settings reach the job, and turning them off builds the job as
   return code;
  };
  const byDefault = await jobFor(defaults);
- for (const line of ['RECLAIM_MODULES = true', 'RECLAIM_THREADS = true', 'RECLAIM_RENDER_STEPS = true', 'INSTANCE_POLICY = "report"', 'FAIL_ON_LEAK = false', 'MEMORY_LOG_EVERY = 500']) {
+ for (const line of ['RECLAIM_MODULES = true', 'THREAD_POLICY = "on"', 'RECLAIM_RENDER_STEPS = true', 'INSTANCE_POLICY = "report"', 'FAIL_ON_LEAK = false', 'MEMORY_LOG_EVERY = 500']) {
   assert.ok(byDefault.includes(`local ${line}\n`), `default job lacks ${line}`);
  }
  const disabled = await jobFor(off);
- for (const line of ['RECLAIM_MODULES = false', 'RECLAIM_THREADS = false', 'RECLAIM_RENDER_STEPS = false', 'INSTANCE_POLICY = "off"', 'FAIL_ON_LEAK = false', 'MEMORY_LOG_EVERY = 0']) {
+ for (const line of ['RECLAIM_MODULES = false', 'THREAD_POLICY = "off"', 'RECLAIM_RENDER_STEPS = false', 'INSTANCE_POLICY = "off"', 'FAIL_ON_LEAK = false', 'MEMORY_LOG_EVERY = 0']) {
   assert.ok(disabled.includes(`local ${line}\n`), `disabled job lacks ${line}`);
  }
  const custom = await jobFor(tuned);
- for (const line of ['RECLAIM_MODULES = false', 'RECLAIM_THREADS = true', 'INSTANCE_POLICY = "destroy"', 'FAIL_ON_LEAK = true', 'MEMORY_LOG_EVERY = 100']) {
+ for (const line of ['RECLAIM_MODULES = false', 'THREAD_POLICY = "report"', 'INSTANCE_POLICY = "destroy"', 'FAIL_ON_LEAK = true', 'MEMORY_LOG_EVERY = 100']) {
   assert.ok(custom.includes(`local ${line}\n`), `tuned job lacks ${line}`);
  }
+});
+
+test('a thread policy setting resolves to on, report or off', () => {
+ const {threadPolicy} = require('../out/liveSyncScriptTemplate');
+ assert.equal(threadPolicy('report'), 'report');
+ assert.equal(threadPolicy('off'), 'off');
+ assert.equal(threadPolicy(false), 'off');
+ assert.equal(threadPolicy(true), 'on');
+ assert.equal(threadPolicy(undefined), 'on');
+ assert.equal(threadPolicy('bogus'), 'on');
 });
 
 test('the command line accepts --chunk-size for Studio runs only', () => {

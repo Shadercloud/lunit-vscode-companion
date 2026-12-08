@@ -2,7 +2,7 @@
   "name": "vscode-lunit-companion",
   "displayName": "Lunit Test Companion",
   "description": "Discover and run @rbxts/lunit tests from VS Code's Test Explorer.",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "publisher": "ShaderCloud",
   "author": "ShaderCloud",
   "license": "MIT",
@@ -224,12 +224,27 @@
         "lunit.studio.reclaim.enabled": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Live-sync: reclaim what each finished test and test module leaves behind, so a long Studio run does not run out of memory or threads. After each test (and its `afterEach`), threads it started that are still alive are cancelled, and render steps it bound through `@rbxts/services`' RunService are unbound. After each test module, it and the modules only it loaded leave the require cache. Each test that left something behind gets a `[lunit] LEAK` line, and the run ends with a count. Off: nothing is reclaimed or reported, as before. See `lunit.studio.reclaim.instances` and `lunit.studio.reclaim.failOnLeak`."
+          "markdownDescription": "Live-sync: reclaim what each finished test and test module leaves behind, so a long Studio run does not run out of memory or threads. After each test (and its `afterEach`), threads its own code started that are still alive are cancelled (see `lunit.studio.reclaim.threads`), and render steps it bound through `@rbxts/services`' RunService are unbound. After each test module, it and the modules only it loaded leave the require cache. Each test that left something behind gets a `[lunit] LEAK` line, and the run ends with a count. Off: nothing is reclaimed or reported, as before. See `lunit.studio.reclaim.threads`, `lunit.studio.reclaim.instances` and `lunit.studio.reclaim.failOnLeak`."
         },
         "lunit.studio.reclaim.modules": {
           "type": "boolean",
           "default": true,
           "markdownDescription": "Live-sync, with `lunit.studio.reclaim.enabled`: after each test module, drop it and the modules only it loaded from the run's require cache, so their module-level state (caches, fixtures, the test class) can be collected. The next test module that imports one of those modules loads it afresh, as a parallel Lune run already does. RuntimeLib, `@rbxts/lunit` and what they load stay shared. Turn this off if test modules rely on module state another test module set up."
+        },
+        "lunit.studio.reclaim.threads": {
+          "type": "string",
+          "enum": [
+            "on",
+            "report",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Cancel a leftover thread when the test module's own code started it; at the end of the test module, also cancel the ones started by modules leaving the require cache with it. Threads a shared module started (React's scheduler, for one) are reported and left running.",
+            "Report leftover threads, with the module that started them, and cancel none.",
+            "Do not track threads."
+          ],
+          "default": "on",
+          "markdownDescription": "Live-sync, with `lunit.studio.reclaim.enabled`: what to do with threads still alive after a test and its `afterEach`. Turning this to `report` or `off` keeps module and instance reclaim."
         },
         "lunit.studio.reclaim.instances": {
           "type": "string",

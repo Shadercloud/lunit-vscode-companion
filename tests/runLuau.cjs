@@ -33,11 +33,12 @@ async function main() {
 		const tasks = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/liveSyncTasks.luau', tasksJob], { stdio: 'inherit', timeout: 60000 });
 		if (tasks.error) throw tasks.error;
 		if (tasks.status !== 0) return tasks.status ?? 1;
-		const all = { modules: true, threads: true, renderSteps: true, failOnLeak: false };
+		const all = { modules: true, threads: 'on', renderSteps: true, failOnLeak: false };
 		const reclaimJobs = [
 			{ reclaim: { ...all, instances: 'destroy' }, memoryLogEveryTests: 2 },
 			{ reclaim: { ...all, instances: 'report', failOnLeak: true } },
 			{},
+			{ reclaim: { ...all, threads: 'report', instances: 'destroy' } },
 		].map((options, index) => {
 			const file = path.join(dir, `job-reclaim-${index}.luau`);
 			fs.writeFileSync(file, buildLiveSyncJobScript(options));
