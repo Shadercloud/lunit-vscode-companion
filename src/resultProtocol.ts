@@ -25,6 +25,13 @@ export const LIVE_START_MARKER = '@@LUNIT_START@@';
 export const LIVE_RESULT_MARKER = '@@LUNIT_LIVE@@';
 
 /**
+ * Starts the whole output of a live-sync job the Studio plugin refused to run
+ * because the place had not synced the build it was compiled from (see
+ * studioPluginTemplate.ts); the rest of that output is the message.
+ */
+export const STALE_MARKER = '@@LUNIT_STALE@@';
+
+/**
  * Lines meant for machines, not people: the per-test result lines here, and
  * the module listing / block summary lines of a parallel Lune run
  * (luneBlockProtocol.ts). Written out literally rather than imported so this

@@ -33,7 +33,7 @@ async function main() {
 		const tasks = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/liveSyncTasks.luau', tasksJob], { stdio: 'inherit', timeout: 60000 });
 		if (tasks.error) throw tasks.error;
 		if (tasks.status !== 0) return tasks.status ?? 1;
-		for (const scenario of ['', 'cancel-startup', 'slow-unused-ports', 'remembered-workspace', 'remembered-unavailable', 'panel-layout-owned', 'quiet-startup', 'abandon-hung-job', 'busy-job']) {
+		for (const scenario of ['', 'cancel-startup', 'slow-unused-ports', 'remembered-workspace', 'remembered-unavailable', 'panel-layout-owned', 'quiet-startup', 'abandon-hung-job', 'busy-job', 'stale-stamp', 'fresh-stamp']) {
 			const selection = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/pluginSelection.luau', plugin, scenario], { stdio: 'inherit' });
 			if (selection.error) throw selection.error;
 			if (selection.status !== 0) return selection.status ?? 1;

@@ -10,7 +10,8 @@ import { buildLiveSyncJobScript, moduleNameForTestFile } from './liveSyncScriptT
 import { SlowTestFilter, TestSelection } from './luauTestFilterTemplate';
 import { RunOutcome } from './luneRunner';
 import { runCommand } from './processRunner';
-import { LiveEvent, parseLiveLine, parseResultLines } from './resultProtocol';
+import { LiveEvent, parseLiveLine, parseResultLines, STALE_MARKER } from './resultProtocol';
+import { chooseStudio, describeRouting, modulesForFiles, readLatestBuildStamp, workspaceKeyFor, writeBuildStamp } from './studioRouting';
 import { isRojoServeRunning } from './rojoDetect';
 import { describeToolFailure } from './toolDiagnostics';
 import { buildStudioProjectFile, parsePackageName } from './studioProjectTemplate';
@@ -364,6 +365,20 @@ export interface StudioLiveHooks {
 /** VS Code waits this much longer than the live-sync timeout for the job's own report. */
 const LIVE_SYNC_REPORT_GRACE_SECONDS = 15;
 
+/** Which connected Studio window a live-sync run goes to (see studioRouting.ts). */
+export interface StudioRouting {
+	/** `--studio-place`: a PlaceId or place name, for this run. Overrides lunit.studio.placeId. */
+	place?: string;
+	/** Files of the tests this run executes. */
+	runFiles?: readonly string[];
+	/** Files of every test in the workspace (the test root). */
+	allFiles?: readonly string[];
+}
+
+function failedOutcome(message: string): RunOutcome {
+	return { code: 2, output: message, timedOut: false, cancelled: false, error: message };
+}
+
 async function runViaLiveSync(
 	config: LunitConfig,
 	bridge: LiveSyncBridge,
@@ -373,6 +388,7 @@ async function runViaLiveSync(
 	slow: SlowTestFilter | undefined,
 	selectedFiles: readonly string[] | undefined,
 	live: StudioLiveHooks | undefined,
+	routing: StudioRouting,
 ): Promise<RunOutcome> {
 	const selectedModules = selectedFiles ? new Set(selectedFiles.map(moduleNameForTestFile)) : undefined;
 	onOutput(
@@ -383,6 +399,32 @@ async function runViaLiveSync(
 		onOutput(
 			'[lunit] WARNING: no "rojo serve" was detected on this machine. Tests will still run, but against whatever code was last synced into that Studio instance -- possibly stale, or from a different project -- not necessarily your current changes. Start "rojo serve" for this project if that\'s not what you want.\n',
 		);
+	}
+
+	// Pick the window before compiling, so a run with nowhere to go fails at
+	// once. One window, with no place named, prints nothing new.
+	const workspaceKey = workspaceKeyFor(config.workspaceRoot);
+	const place = routing.place ?? (config.studio.placeId !== '' ? config.studio.placeId : undefined);
+	const placeSource = routing.place !== undefined ? '--studio-place' : 'lunit.studio.placeId';
+	const neededModules = modulesForFiles(routing.runFiles ?? selectedFiles);
+	const studios = bridge.listStudios();
+	const latestStamp = readLatestBuildStamp(config);
+	const choice = chooseStudio({
+		studios,
+		place,
+		placeSource,
+		modules: neededModules,
+		allModules: modulesForFiles(routing.allFiles),
+		workspaceKey,
+		latestStamp,
+	});
+	if (choice.kind === 'error') {
+		const message = `[lunit] ${choice.message}`;
+		onOutput(`${message}\n`);
+		return failedOutcome(message);
+	}
+	if (choice.kind === 'chosen' && (studios.length > 1 || place !== undefined)) {
+		onOutput(describeRouting(studios, choice.studio, choice.reason, workspaceKey, latestStamp));
 	}
 
 	if (!config.skipCompile) {
@@ -406,10 +448,24 @@ async function runViaLiveSync(
 		}
 	}
 
+	// The build stamp: the chosen window runs nothing until Rojo has synced
+	// it, so it can never test the code from before this compile. Plugins
+	// older than 0.11.0 (legacy) cannot wait for it; they get the fixed delay.
+	let stamp: string | undefined;
+	if (choice.kind === 'chosen') {
+		try {
+			stamp = writeBuildStamp(config, neededModules)?.text;
+		} catch (err) {
+			onOutput(`[lunit] WARNING: could not write the build stamp (${String(err)}); Studio cannot confirm it synced this build.\n`);
+		}
+	}
 	if (config.studio.liveSync.syncDelaySeconds > 0) {
 		onOutput('[lunit] giving your running "rojo serve" a moment to sync the compiled changes...\n');
-		await new Promise((resolve) => setTimeout(resolve, config.studio.liveSync.syncDelaySeconds * 1000));
+		if (stamp === undefined) {
+			await new Promise((resolve) => setTimeout(resolve, config.studio.liveSync.syncDelaySeconds * 1000));
+		}
 	}
+	const stampTimeoutSeconds = Math.max(1, config.studio.liveSync.syncTimeoutSeconds);
 
 	try {
 		// The job bounds itself (load timeout per module, whole-run watchdog at
@@ -425,9 +481,12 @@ async function runViaLiveSync(
 				testTimeoutSeconds: config.studio.testTimeoutSeconds,
 				selectedModules: selectedModules ? [...selectedModules] : undefined,
 			}),
-			(config.studio.liveSync.timeoutSeconds + LIVE_SYNC_REPORT_GRACE_SECONDS) * 1000,
+			(config.studio.liveSync.timeoutSeconds + LIVE_SYNC_REPORT_GRACE_SECONDS + (stamp !== undefined ? stampTimeoutSeconds : 0)) * 1000,
 			token,
 			{
+				target: choice.kind === 'chosen' ? choice.studio.session : undefined,
+				stamp,
+				stampTimeoutSeconds,
 				testTimeoutMs: config.studio.testTimeoutSeconds * 1000,
 				onLines: live ? (lines) => {
 					for (const line of lines) {
@@ -437,6 +496,12 @@ async function runViaLiveSync(
 				} : undefined,
 			},
 		);
+		if (output.startsWith(STALE_MARKER)) {
+			// The window never showed this build: nothing ran there.
+			const message = `[lunit] ERROR: ${output.slice(STALE_MARKER.length).trim()}`;
+			onOutput(`${message}\n`);
+			return failedOutcome(message);
+		}
 		onOutput(output + '\n');
 		const anyFailed = output.includes('[lunit] ERROR:') || parseResultLines(output).some((r) => r.status === 'failed');
 		return { code: anyFailed ? 1 : 0, output, timedOut: false, cancelled: false };
@@ -480,17 +545,26 @@ export async function runViaStudio(
 	slow?: SlowTestFilter,
 	selectedFiles?: readonly string[],
 	live?: StudioLiveHooks,
+	routing: StudioRouting = {},
 ): Promise<RunOutcome> {
 	const cwd = config.workspaceRoot;
 	const studio = config.studio;
 
 	if (bridge && config.studio.liveSync.enabled && bridge.isPluginConnected) {
 		if (hasRojoProjectFile(cwd)) {
-			return runViaLiveSync(config, bridge, token, onOutput, selection, slow, selection ? selectedFiles : undefined, live);
+			return runViaLiveSync(config, bridge, token, onOutput, selection, slow, selection ? selectedFiles : undefined, live, routing);
 		}
 		onOutput(
 			'[lunit] the Lunit Studio plugin is connected, but this project has no Rojo project file of its own (e.g. default.project.json) -- there\'s nothing here for "rojo serve" to serve, so the connected Studio instance is presumably showing some other project (or nothing). Building a standalone place and launching a new Studio process instead.\n',
 		);
+	}
+
+	// --studio-place names a window that is not there: building a fresh place
+	// instead would not be what was asked for.
+	if (routing.place !== undefined) {
+		const message = `[lunit] --studio-place "${routing.place}": no Roblox Studio window is connected through the Lunit plugin, so there is no window to run in. Open the place in Studio (with the Lunit plugin connected to this workspace), or leave out --studio-place to build and launch a fresh Studio.`;
+		onOutput(`${message}\n`);
+		return failedOutcome(message);
 	}
 
 	// Build-and-launch reports only at the end: no live results.

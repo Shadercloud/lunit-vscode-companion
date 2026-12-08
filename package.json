@@ -2,7 +2,7 @@
   "name": "vscode-lunit-companion",
   "displayName": "Lunit Test Companion",
   "description": "Discover and run @rbxts/lunit tests from VS Code's Test Explorer.",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "publisher": "ShaderCloud",
   "author": "ShaderCloud",
   "license": "MIT",
@@ -213,6 +213,14 @@
           "default": false,
           "markdownDescription": "Print the Studio plugin's status lines to Studio's Output window (looking for VS Code workspaces, connecting, selecting a window), including in each Play server and client. Off, the plugin stays silent unless something goes wrong. Changing it rewrites the installed plugin; restart Studio (or reload the plugin) to pick it up."
         },
+        "lunit.studio.placeId": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "default": "",
+          "markdownDescription": "Live-sync: the Roblox Studio window to run tests in when several are connected (for example a Lobby place and a Game place from the same Rojo repo), by its PlaceId or place name. Empty picks the one window that holds the tests, and fails, listing the windows, when several do. The command line's `--studio-place` overrides this for one run; `--list-studios` shows the connected windows."
+        },
         "lunit.studio.quitAfterExecution": {
           "type": "boolean",
           "default": true,
@@ -261,7 +269,13 @@
         "lunit.studio.liveSync.syncDelaySeconds": {
           "type": "number",
           "default": 1,
-          "description": "After compiling, how long to wait before running tests in the live-synced Studio instance, to give your running `rojo serve` a moment to push the freshly compiled changes in. Increase if results seem to lag one run behind your latest edits."
+          "description": "After compiling, how long to wait before running tests in the live-synced Studio instance, to give your running `rojo serve` a moment to push the freshly compiled changes in. Only used with a Studio plugin older than 0.11.0; a current plugin waits for the build stamp instead (lunit.studio.liveSync.syncTimeoutSeconds)."
+        },
+        "lunit.studio.liveSync.syncTimeoutSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 1,
+          "markdownDescription": "After compiling, the extension writes a build stamp (`lunit-build-stamp.txt`) beside the compiled tests. The chosen Studio window waits this long for Rojo to sync that stamp in before it runs anything. If the stamp never arrives (Rojo disconnected, or syncing slowly), nothing runs and the run fails with \"Studio <name> has not synced the latest build\", instead of testing old code."
         }
       }
     },

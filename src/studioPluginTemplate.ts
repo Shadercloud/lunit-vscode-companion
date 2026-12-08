@@ -11,7 +11,15 @@
  * exactly what makes running tests without ever pressing Play possible.
  *
  * Protocol (127.0.0.1-only, see liveSyncBridge.ts):
- *   GET  {baseUrl}/poll?session=      -> { jobId: string, code: string } | { jobId: null }
+ *   POST {baseUrl}/register           <- what this window holds (studioRouting.ts StudioIdentity)
+ *        Before the first poll, and whenever that changes. VS Code assigns
+ *        each job to one window by session; only that window is handed it.
+ *   GET  {baseUrl}/poll?session=      -> { jobId, code, stamp?, stampTimeoutSeconds? } | { jobId: null, register? }
+ *        With `stamp`, the job only runs once the place's synced
+ *        lunit-build-stamp StringValue holds exactly that text: the build
+ *        VS Code just compiled. If it does not arrive in time (Rojo
+ *        disconnected, or syncing slowly) nothing is run and the job reports
+ *        the place stale (a "@@LUNIT_STALE@@" line).
  *   POST {baseUrl}/heartbeat?jobId=   <- { jobId, phase, test?, testSeconds?, lines: string[] }
  *                                     -> { active: boolean }
  *        About once a second while a job runs, and right before each test
@@ -20,6 +28,7 @@
  *        job's new output lines, so a released run keeps its results.
  *        active false: VS Code released the job, so cancel it and clean up.
  *   POST {baseUrl}/result             <- { jobId: string, output: string }
+ *   POST {baseUrl}/unregister         best effort, as the plugin unloads (Studio closing).
  * Every request carries the selected window's instanceId and this plugin's session id.
  *
  * `code` is `loadstring`'d and called directly; its return value (a plain
@@ -30,6 +39,8 @@
  *
  */
 import { buildStudioPickerScript } from './studioPickerTemplate';
+import { BUILD_STAMP_NAME } from './studioRouting';
+import { STALE_MARKER } from './resultProtocol';
 const TOOLBAR_ICON = 'rbxassetid://14098599607';
 /**
  * `debug` (the `lunit.studio.debug` setting, baked in at install) shows the
@@ -77,6 +88,153 @@ local UNREACHABLE_ABANDON_SECONDS = 10
 -- How long to keep retrying a result VS Code could not take, before polling again.
 local RESULT_RETRY_SECONDS = 30
 local activeJobThread = nil
+
+-- What this window holds, registered with the selected VS Code window so a
+-- job goes to the window that has its tests (see studioRouting.ts). The
+-- place is scanned at start and again, at most every RESCAN_SECONDS, after a
+-- ModuleScript or a build stamp is added or removed (Rojo syncing). Uses the
+-- same rules as the job's own test discovery.
+local STAMP_NAME = "${BUILD_STAMP_NAME}"
+local STALE_MARKER = "${STALE_MARKER}"
+local RESCAN_SECONDS = 2
+local MAX_REPORTED_MODULES = 5000
+local placeScan = { generation = 0, at = -math.huge, dirty = true, modules = {}, count = 0, roots = {}, hasLunit = false, stampValues = {} }
+local scanConnections = {}
+local function isProjectInstance(instance)
+	local ancestor = instance
+	while ancestor and ancestor ~= game do
+		if ancestor:IsA("Plugin") or (ancestor.Parent == game and ancestor.Name == "PluginDebugService") then return false end
+		ancestor = ancestor.Parent
+	end
+	return true
+end
+local function scanPlace()
+	placeScan.at = os.clock()
+	placeScan.dirty = false
+	local ok, descendants = pcall(function() return game:GetDescendants() end)
+	if not ok or type(descendants) ~= "table" then return end
+	local modules, roots, rootSet, count, stamps = {}, {}, {}, 0, {}
+	local runtimes, frameworks = 0, 0
+	for _, instance in descendants do
+		pcall(function()
+			if instance:IsA("ModuleScript") then
+				local name = instance.Name
+				if name == "RuntimeLib" then runtimes += 1 end
+				if (name:match("%.test$") or name:match("%.spec$")) and (instance.Parent == nil or instance.Parent.Name ~= "forks")
+					and isProjectInstance(instance) then
+					count += 1
+					if #modules < MAX_REPORTED_MODULES then table.insert(modules, name) end
+					local parts = string.split(instance.Parent and instance.Parent:GetFullName() or "", ".")
+					local root = table.concat(parts, ".", 1, math.min(#parts, 2))
+					if root ~= "" and not rootSet[root] then rootSet[root] = true table.insert(roots, root) end
+				end
+			elseif instance.Name == STAMP_NAME and instance:IsA("StringValue") and isProjectInstance(instance) then
+				table.insert(stamps, instance)
+			end
+			if instance.Name == "lunit" and instance.Parent and instance.Parent.Name == "@rbxts" then frameworks += 1 end
+		end)
+	end
+	placeScan.modules, placeScan.count, placeScan.roots, placeScan.stampValues = modules, count, roots, stamps
+	placeScan.hasLunit = runtimes >= 1 and frameworks >= 1
+	placeScan.generation += 1
+end
+local function markDirty(instance)
+	if instance.Name == STAMP_NAME or instance:IsA("ModuleScript") then placeScan.dirty = true end
+end
+pcall(function()
+	table.insert(scanConnections, game.DescendantAdded:Connect(markDirty))
+	table.insert(scanConnections, game.DescendantRemoving:Connect(markDirty))
+end)
+local function refreshScan(minSeconds)
+	if placeScan.dirty and os.clock() - placeScan.at >= minSeconds then scanPlace() end
+end
+-- The synced build stamps' current text (read live: Rojo updates Value in place).
+local function currentStamps()
+	local values = {}
+	for _, stamp in placeScan.stampValues do
+		local ok, value = pcall(function() return stamp.Parent ~= nil and stamp.Value or nil end)
+		if ok and type(value) == "string" then table.insert(values, value) end
+	end
+	return values
+end
+local function dataModelKind()
+	local ok, kind = pcall(function()
+		local runService = game:GetService("RunService")
+		if runService:IsEdit() then return "edit" end
+		if runService:IsServer() then return "server" end
+		if runService:IsClient() then return "client" end
+		return "unknown"
+	end)
+	return (ok and type(kind) == "string") and kind or "unknown"
+end
+local function placeInfo()
+	local ok, placeId, gameId, name = pcall(function() return game.PlaceId, game.GameId, game.Name end)
+	if not ok then return 0, 0, "" end
+	return tonumber(placeId) or 0, tonumber(gameId) or 0, tostring(name or "")
+end
+local function currentIdentity()
+	refreshScan(RESCAN_SECONDS)
+	local placeId, gameId, placeName = placeInfo()
+	return {
+		session = SESSION_ID, placeId = placeId, placeName = placeName, gameId = gameId, dataModel = dataModelKind(),
+		testModules = placeScan.modules, testModuleCount = placeScan.count, testRoots = placeScan.roots,
+		hasLunit = placeScan.hasLunit, stamps = currentStamps(),
+	}
+end
+local function identitySignature(identity)
+	return table.concat({ tostring(identity.placeId), identity.placeName, identity.dataModel, tostring(placeScan.generation),
+		table.concat(identity.stamps, "|") }, ";")
+end
+-- Registers this window with the selected VS Code window when what it holds
+-- changed since the last registration there (or VS Code asked for it).
+local function register(target, query: string)
+	local identity = currentIdentity()
+	local signature = identitySignature(identity)
+	if target.registered == signature then return end
+	local ok, response = pcall(function()
+		return HttpService:RequestAsync({
+			Url = target.baseUrl .. "/register" .. query,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode(identity),
+		})
+	end)
+	-- 404: a VS Code extension older than 0.11.0, which keeps no registry.
+	if ok and (response.Success or response.StatusCode == 404) then target.registered = signature end
+end
+local function stampMatches(expected: string): (boolean, { string })
+	local values = currentStamps()
+	local wanted = string.gsub(expected, "^%s*(.-)%s*$", "%1")
+	for _, value in values do
+		if string.gsub(value, "^%s*(.-)%s*$", "%1") == wanted then return true, values end
+	end
+	return false, values
+end
+local function buildOf(stampText: string): string
+	local ok, decoded = pcall(function() return HttpService:JSONDecode(stampText) end)
+	if ok and type(decoded) == "table" and type(decoded.build) == "string" then return decoded.build end
+	return stampText
+end
+-- Waits for the place to show the build the job was compiled from. Returns
+-- nil once it does, or the stale report when it never arrives.
+local function waitForStamp(expected: string, timeout: number): string?
+	local deadline = os.clock() + timeout
+	while alive do
+		refreshScan(0.5)
+		local matched, values = stampMatches(expected)
+		if matched then return nil end
+		if os.clock() >= deadline then
+			local _, _, placeName = placeInfo()
+			local have = {}
+			for _, value in values do table.insert(have, buildOf(value)) end
+			return STALE_MARKER .. 'Studio "' .. placeName .. '" has not synced the latest build (Rojo disconnected?): after '
+				.. tostring(timeout) .. " s it still shows " .. (#have > 0 and ("build " .. table.concat(have, ", ")) or "no Lunit build stamp")
+				.. ", not build " .. buildOf(expected) .. ". Nothing was run. Reconnect Rojo in that Studio window (or restart rojo serve), then run again."
+		end
+		task.wait(0.1)
+	end
+	return nil
+end
 
 -- Heartbeats run while a job does. Each one tells the selected window the
 -- job is alive, which test (if any) is running and for how long, and carries
@@ -135,7 +293,7 @@ end
 -- Runs the job on its own thread so this one can keep heartbeating. When VS
 -- Code no longer wants the job, it is cancelled and cleaned up here, so a job
 -- that never returns can never wedge the bridge. Returns nil when abandoned.
-local function runJob(code: string, target, query: string, jobId: string): string?
+local function runJob(code: string, target, query: string, jobId: string, stamp: string?, stampTimeout: number?): string?
 	local fn, compileErr = loadstring(code)
 	if not fn then
 		return "[lunit] ERROR: failed to compile job: " .. tostring(compileErr)
@@ -154,6 +312,16 @@ local function runJob(code: string, target, query: string, jobId: string): strin
 	activeOwner = owner
 	local finished, ok, result = false, false, nil
 	local jobThread = coroutine.create(function()
+		if type(stamp) == "string" then
+			-- Reported as "syncing" in heartbeats until the build arrives.
+			owner.phase = "syncing"
+			local stale = waitForStamp(stamp, type(stampTimeout) == "number" and stampTimeout or 15)
+			if stale ~= nil then
+				ok, result, finished = true, stale, true
+				return
+			end
+			owner.phase = nil
+		end
 		ok, result = pcall(fn, owner)
 		finished = true
 	end)
@@ -193,6 +361,7 @@ local function poll()
 	local target = selected
 	if not target then return end
 	local query = "?instanceId=" .. HttpService:UrlEncode(target.instanceId) .. "&session=" .. HttpService:UrlEncode(SESSION_ID)
+	register(target, query)
 	local requestOk, response = pcall(function()
 		return HttpService:RequestAsync({
 			Url = target.baseUrl .. "/poll" .. query,
@@ -219,11 +388,12 @@ local function poll()
 	local decodeOk, body = pcall(function()
 		return HttpService:JSONDecode(response.Body)
 	end)
+	if decodeOk and type(body) == "table" and body.register == true then target.registered = nil end
 	if not decodeOk or not body or not body.jobId then
 		return
 	end
 
-	local output = runJob(body.code, target, query, body.jobId)
+	local output = runJob(body.code, target, query, body.jobId, body.stamp, body.stampTimeoutSeconds)
 	if output == nil then return end
 
 	-- Retry a transient HTTP failure for a while, but never for ever: VS Code
@@ -246,6 +416,18 @@ end
 
 plugin.Unloading:Connect(function()
 	alive = false
+	for _, connection in scanConnections do pcall(function() connection:Disconnect() end) end
+	-- Best effort: tell the selected window this one is going, so a job it
+	-- holds is released now rather than when its heartbeat is missed.
+	local target = selected
+	if target then
+		task.spawn(pcall, function()
+			HttpService:RequestAsync({
+				Url = target.baseUrl .. "/unregister?instanceId=" .. HttpService:UrlEncode(target.instanceId) .. "&session=" .. HttpService:UrlEncode(SESSION_ID),
+				Method = "POST",
+			})
+		end)
+	end
 	cancelDiscovery()
 	destroyPanels()
 	if activeThread then pcall(task.cancel, activeThread) end

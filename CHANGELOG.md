@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.11.0
+
+Runs go to the right Roblox Studio window, and never against stale code. **Reinstall the Studio plugin**
+(Lunit: Install Roblox Studio Live-Sync Plugin, then restart Studio or reload the plugin); an older plugin
+keeps working as before, without any of the below.
+
+### Fixed
+
+- **With several Studio windows connected, a job no longer goes to whichever polls first.** With a Lobby and
+  a Game place from the same Rojo repo both connected, a `--studio` run could land in the Lobby, load a few
+  placeholder modules and report every test as "No matching result found". Each plugin now registers its
+  place (name, PlaceId, GameId, Edit or Play DataModel), the test modules and test roots it holds, and its
+  synced build stamp. The bridge assigns each job to one window, and only that window can take it.
+- **The window is chosen, or the run fails clearly.** `--studio-place <PlaceId|name>` (or the new
+  **`lunit.studio.placeId`** setting) names it; otherwise the one Edit-mode window holding the run's test
+  modules is used. When none qualifies, or several do, the run fails at once, before compiling, listing
+  each window's name, PlaceId, test-module count and Rojo state, and how to pick one. One window alone is
+  used as before, unless it holds no test modules at all.
+- **Stale code is refused.** After compiling, a build stamp (`lunit-build-stamp.txt`) is written beside the
+  compiled tests. The chosen window waits up to **`lunit.studio.liveSync.syncTimeoutSeconds`** (new,
+  default 15) for Rojo to sync it in, and runs nothing until then. If it never arrives (Rojo disconnected,
+  "not enough memory"), the run fails with `Studio "<name>" has not synced the latest build (Rojo
+  disconnected?)`, exit code 2. This replaces the fixed `syncDelaySeconds` wait for current plugins.
+- **A window that disconnects mid-job releases the run at once.** The plugin says goodbye as it unloads
+  (Studio closing, plugin reloading), and a job assigned to a window that stops polling before taking it is
+  released after 5 s, naming the window. A second Studio window polling while the first is busy in a long
+  test no longer releases that test's run; only a restart of the same place does.
+- Through the VS Code window, a run that could not be performed at all now exits with code 2, as it already
+  did standalone.
+
+### Added
+
+- **`lunit-cli --list-studios`** lists the connected Studio windows and the one a run would use. With more
+  than one window connected (or a place named), every Studio run also prints the windows and where the job
+  went. With one window and no place named, the output is unchanged.
+
 ## 0.10.1
 
 ### Fixed

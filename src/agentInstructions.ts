@@ -129,6 +129,12 @@ ${cliCommand(cliLauncherPath, '--studio')}
 - Studio runs can take a while (up to a few minutes if a new Studio process
   has to be launched); wait for the command to finish rather than assuming
   it hung. Use \`--help\` for every option.
+- With several Studio windows connected (e.g. a Lobby and a Game place), a
+  \`--studio\` run goes to the one holding the tests, and fails, listing the
+  windows, when that is not clear. \`... --list-studios\` shows them; add
+  \`--studio-place <PlaceId|name>\` to pick one. "has not synced the latest
+  build (Rojo disconnected?)" means that Studio's Rojo connection dropped:
+  tell the user to reconnect Rojo there; nothing was run.
 - If a Studio run is refused because another live-sync run is executing, and
   no run of yours is in progress, \`... --cancel\` releases it at once. Never
   ask for a VS Code reload or a Studio restart for that.

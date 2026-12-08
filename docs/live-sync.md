@@ -210,9 +210,47 @@ gets an explicit "bridge is outdated" error. Tests tagged `@Tag("Lune")` are lef
 out of the job entirely, so long Lune-only suites do not count against these
 timeouts.
 
-Compile and the existing `syncDelaySeconds` delay are unchanged. Fresh snapshots
-contain the source present in Studio at snapshot time; they do not prove Rojo has
-finished syncing. Adjust the existing delay when needed.
+A snapshot holds the source present in Studio at snapshot time, which on its own
+does not prove Rojo has finished syncing. Since 0.11.0 the build stamp does: see
+below.
+
+## Routing and build stamps (0.11.0)
+
+Several Studio windows (and a Play session's server and client copies) can poll
+one bridge. Each plugin session sends `POST /register` before its first poll and
+again whenever what it holds changes: PlaceId, place name, GameId, DataModel
+(`edit`/`server`/`client`), the `*.test`/`*.spec` ModuleScripts found by the job's
+own discovery rules (names, count, top two path segments as test roots), whether
+RuntimeLib and `@rbxts/lunit` are present, and the values of every synced
+`lunit-build-stamp` StringValue. The place is rescanned at most every 2 s after a
+ModuleScript or stamp is added or removed. `GET /studios` lists the windows seen
+in the last 5 s (`studioStaleMs`), plus the one holding the job.
+
+`studioRouting.ts` `chooseStudio` picks one session before compiling: a place
+named by `--studio-place` or `lunit.studio.placeId`; else, among Edit windows (all
+windows if none is in Edit), a lone window if it holds any test module, otherwise
+the most of the run's modules, then the most of the workspace's, then the one whose
+stamp names this workspace. A tie or no candidate is an error listing every
+window. Plugins that never register (older than 0.11.0) leave the choice
+`legacy`: the job is untargeted and the first poll takes it, as before.
+
+`runJob({ target })` delivers only to that session's poll; other sessions get
+`{ jobId: null }`. A target that stops polling for `studioStaleMs` before taking
+the job releases it; `POST /unregister` (sent best-effort as the plugin unloads)
+releases a job the session holds or was assigned. The restart rule (a new session
+polling while the holder has been silent 2.5 s) now applies only when both
+sessions report the same place and DataModel, so a second window polling no
+longer releases a busy test's run.
+
+After the compile, `writeBuildStamp` writes `lunit-build-stamp.txt` (JSON:
+workspace key, unique build id, Rojo project name and serve port) beside the
+compiled test modules the run needs. Rojo syncs it as a StringValue; a directory
+holding the tests is by definition synced into the window that holds them. The
+job carries the stamp text; the plugin waits (phase `syncing`, still
+heartbeating) up to `syncTimeoutSeconds` for a stamp with exactly that text, and
+otherwise returns `@@LUNIT_STALE@@<message>` without calling the job. The runner
+turns that into a run error (exit code 2). The fixed `syncDelaySeconds` sleep is
+kept only for the legacy (unregistered) case.
 
 ## Bridge update
 

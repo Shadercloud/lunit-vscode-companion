@@ -98,6 +98,11 @@ export interface LunitConfig {
 		testTimeoutSeconds: number;
 		/** Live-sync: a test taking at least this long gets a warning line; 0 turns it off. */
 		slowTestWarningSeconds: number;
+		/**
+		 * Live-sync: the Studio window to run in, by PlaceId or place name, when
+		 * several are connected. Empty picks the window holding the tests.
+		 */
+		placeId: string;
 		liveSync: {
 			enabled: boolean;
 			port: number;
@@ -105,6 +110,8 @@ export interface LunitConfig {
 			/** Per test module: how long one module's load may take before it is abandoned and reported as errored. */
 			loadTimeoutSeconds: number;
 			syncDelaySeconds: number;
+			/** How long the chosen Studio waits for the build just compiled to sync in before refusing to run stale code. */
+			syncTimeoutSeconds: number;
 		};
 	};
 }
@@ -204,12 +211,14 @@ export function buildConfig(root: string, storageDir: string, get: SettingReader
 			timeoutSeconds: get<number>('studio.timeoutSeconds', 180),
 			testTimeoutSeconds: get<number>('studio.testTimeoutSeconds', 120),
 			slowTestWarningSeconds: get<number>('studio.slowTestWarningSeconds', 5),
+			placeId: String(get<string | number>('studio.placeId', '') ?? '').trim(),
 			liveSync: {
 				enabled: get<boolean>('studio.liveSync.enabled', true),
 				port: get<number>('studio.liveSync.port', DEFAULT_LIVE_SYNC_PORT),
 				timeoutSeconds: get<number>('studio.liveSync.timeoutSeconds', 30),
 				loadTimeoutSeconds: get<number>('studio.liveSync.loadTimeoutSeconds', 10),
 				syncDelaySeconds: get<number>('studio.liveSync.syncDelaySeconds', 1),
+				syncTimeoutSeconds: get<number>('studio.liveSync.syncTimeoutSeconds', 15),
 			},
 		},
 	};

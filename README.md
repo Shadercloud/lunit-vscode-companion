@@ -46,6 +46,27 @@ The plugin keeps Studio's Output quiet unless something goes wrong; set `lunit.s
 to see its status lines (discovery, connecting, selecting). Changing it rewrites the installed plugin;
 restart Studio or reload the plugin to pick it up. The CLI discovers the window containing
 its working directory; if multiple windows contain the same project, use `--port` to choose one.
+
+**Several Studio windows on one workspace** (say a Lobby place and a Game place from the same Rojo repo)
+can all connect. Each plugin registers its place (name, PlaceId, GameId, Edit or Play DataModel), the test
+modules it holds, and the build stamp Rojo last synced into it. A run goes to exactly one window, and only
+that window can take the job:
+
+1. the window named by `--studio-place <PlaceId|name>` (command line) or `lunit.studio.placeId` (setting);
+2. otherwise the one Edit-mode window holding the tests the run needs (then the most of the workspace's
+   test modules, then the one synced to this workspace). One window alone is used as before;
+3. otherwise the run fails at once, listing the connected windows (name, PlaceId, test-module count, Rojo
+   state) and how to pick one. It never runs in a window that holds no tests.
+
+With more than one window connected (or a place named), each run prints the windows and where the job went;
+`lunit-cli --list-studios` prints the same without running anything.
+
+**Stale code is refused.** After compiling, the extension writes a build stamp (`lunit-build-stamp.txt`)
+beside the compiled tests; Rojo syncs it into Studio as a StringValue. The chosen window runs nothing until
+it shows that exact stamp, waiting up to `lunit.studio.liveSync.syncTimeoutSeconds` (default 15). If it never
+arrives -- Rojo disconnected, say -- the run fails with "Studio "<name>" has not synced the latest build (Rojo
+disconnected?)" and no test runs. The plugin cannot see the Rojo plugin's connection directly; the stamp is
+the evidence. Plugins older than 0.11.0 do none of this: reinstall the plugin after updating.
 Upgrade both the extension and Studio plugin for the picker: older plugins still poll only the base
 port, and older extensions do not appear in the picker. Rojo syncing uses a separate connection.
 For connection errors, click the VS Code Lunit status bar item and check Studio's Output panel.
@@ -263,9 +284,9 @@ Notes:
   Disable just the live-sync fast path (always use standalone mode) with `lunit.studio.liveSync.enabled: false`.
 - The extension itself never talks to any AI-assistant tooling (MCP servers, etc.) to make any of this work --
   the plugin bridge above is the only mechanism, and it's plain HTTP against a server this extension owns.
-- Live-sync mode adds a short delay after compiling (`lunit.studio.liveSync.syncDelaySeconds`, default 1s) to
-  give your own `rojo serve` a moment to push the freshly compiled changes into Studio before running tests --
-  increase it if results seem to lag one run behind your latest edit.
+- Live-sync mode waits for the build stamp after compiling (see above), so a run never tests the code from
+  before your latest edit. With a plugin older than 0.11.0 it falls back to a fixed delay
+  (`lunit.studio.liveSync.syncDelaySeconds`, default 1s).
 - **Rojo required, roblox-ts required**: `rojo build` and `node_modules/roblox-ts/include` must both be
   available; this is virtually always already true for a roblox-ts project.
 - To run a *package's* tests against your real game's place instead (e.g. because a test needs its
@@ -481,6 +502,9 @@ installed version, so the path stays stable across extension updates. Options:
   test (`file`, `className`, `methodName`, `displayName`, `status`, `message`, `elapsedMs`) plus `counts`.
 - Exit code 0 = every test passed or was skipped, 1 = at least one failed or errored, 2 = the run couldn't be
   performed at all (the reason is printed), 130 = cancelled with Ctrl+C.
+- `--studio-place <PlaceId|name>` runs in that Studio window when several are connected (overrides
+  `lunit.studio.placeId`); `--list-studios` lists the connected windows and the one a run would use, and
+  runs nothing. See [several Studio windows](#roblox-studio-profile) above.
 - `--cancel` (alias `--reset`) runs nothing: it cancels any run in progress through this workspace's VS Code
   window and releases its Roblox Studio live-sync run at once, even when Studio never reports back.
 - `--help` lists everything, including `--port`, `--workspace` and `--standalone`.

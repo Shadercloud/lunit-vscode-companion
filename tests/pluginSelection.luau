@@ -38,6 +38,27 @@ table.insert(owner.output, "[lunit] after")
 task.wait(1.3)
 return "done"
 ]]
+-- stale-stamp / fresh-stamp: the place holds one test module and a synced
+-- build stamp. The job names a newer build: stale never syncs it (nothing may
+-- run), fresh syncs it shortly after the job arrives (the job then runs).
+local registrations = {}
+local stampJob = {polls = 0, posted = nil, ran = false, heartbeatPhases = {}}
+local OLD_STAMP = '{"lunit":1,"workspace":"ws","build":"old-build"}'
+local NEW_STAMP = '{"lunit":1,"workspace":"ws","build":"new-build"}'
+local placeInstances = {}
+local gameMock
+local function placeInstance(className, name, parent)
+ local object = {ClassName = className, Name = name, Parent = parent}
+ function object:IsA(class) return self.ClassName == class end
+ function object:GetFullName()
+  local parts, current = {}, self
+  while current and current ~= gameMock do table.insert(parts, 1, current.Name) current = current.Parent end
+  return table.concat(parts, '.')
+ end
+ table.insert(placeInstances, object)
+ return object
+end
+local stampValue
 if scenario == 'remembered-workspace' then
  savedSettings.LunitSelectedWorkspace = '/project34874'
  expectedPort = 34874
@@ -105,7 +126,12 @@ local plugin = {
  end,
 }
 local http = {}
-function http:JSONDecode(value) return value end
+local serde = require('@lune/serde')
+function http:JSONDecode(value)
+ -- Bodies in this harness are tables already; a build stamp is real JSON text.
+ if type(value) == 'string' then return serde.decode('json', value) end
+ return value
+end
 function http:JSONEncode(value) return value end
 function http:UrlEncode(value) return value end
 function http:RequestAsync(request)
@@ -123,6 +149,24 @@ function http:RequestAsync(request)
  end
  assert(port == expectedPort, 'must not poll or post results to the unselected workspace')
  assert(request.Url:find('instanceId=id' .. tostring(expectedPort), 1, true), 'missing selected window identity')
+ if request.Url:find('/register', 1, true) then
+  assert(request.Method == 'POST' and request.Url:find('session=', 1, true), 'a registration names its session')
+  table.insert(registrations, {body = request.Body, polls = stampJob.polls + hung.polls})
+  return {Success = true, Body = {ok = true}}
+ end
+ if scenario == 'stale-stamp' or scenario == 'fresh-stamp' then
+  if request.Url:find('/heartbeat', 1, true) then
+   table.insert(stampJob.heartbeatPhases, request.Body.phase or 'none')
+   return {Success = true, Body = {active = true}}
+  end
+  if request.Method == 'POST' then stampJob.posted = request.Body.output; return {Success = true} end
+  stampJob.polls += 1
+  if stampJob.polls == 1 then
+   if scenario == 'fresh-stamp' then task.delay(0.3, function() stampValue.Value = NEW_STAMP end) end
+   return {Success = true, Body = {jobId = 'stamped', code = 'RAN()\nreturn "ran"', stamp = NEW_STAMP, stampTimeoutSeconds = 0.8}}
+  end
+  return {Success = true, Body = {}}
+ end
  if scenario == 'abandon-hung-job' or scenario == 'busy-job' then
   assert(request.Url:find('session=', 1, true), 'every bridge request must name its plugin session')
   if request.Url:find('/heartbeat', 1, true) then
@@ -151,13 +195,27 @@ function http:RequestAsync(request)
  end
  return {Success = true, Body = delivered and {} or {jobId = 'job', code = 'return "done"'}}
 end
+function http:IsEdit() return true end
+gameMock = {GetService = function() return http end, PlaceId = 0, Name = 'Test Place'}
+if scenario == 'stale-stamp' or scenario == 'fresh-stamp' then
+ gameMock.PlaceId, gameMock.GameId, gameMock.Name = 4242, 77, 'Game'
+ local storage = placeInstance('Folder', 'ReplicatedStorage', gameMock)
+ local tests = placeInstance('Folder', 'Tests', storage)
+ placeInstance('ModuleScript', 'a.test', tests)
+ placeInstance('ModuleScript', 'helper', tests)
+ stampValue = placeInstance('StringValue', 'lunit-build-stamp', tests)
+ stampValue.Value = OLD_STAMP
+ gameMock.GetDescendants = function() return placeInstances end
+ local connectable = {Connect = function() return {Disconnect = function() end} end}
+ gameMock.DescendantAdded, gameMock.DescendantRemoving = connectable, connectable
+end
 local environment = {
  Instance = {new = newObject}, Enum = roblox.Enum, Color3 = roblox.Color3, UDim2 = roblox.UDim2, UDim = roblox.UDim,
  DockWidgetPluginGuiInfo = {new = function(...) return {...} end},
- game = {GetService = function() return http end, PlaceId = 0, Name = 'Test Place'},
+ game = gameMock,
  plugin = plugin, task = task, print = function(message) table.insert(prints, message) end, warn = function(message) table.insert(warnings, message) end,
  loadstring = function(code)
-  return luau.load(code, {environment = {CLEANED = function() hung.cleaned = true end, task = task}, injectGlobals = true})
+  return luau.load(code, {environment = {CLEANED = function() hung.cleaned = true end, RAN = function() stampJob.ran = true end, task = task}, injectGlobals = true})
  end,
 }
 luau.load(fs.readFile(process.args[1]), {environment = environment, injectGlobals = true})()
@@ -195,6 +253,34 @@ if scenario == 'debug-startup' then
  assert(#warnings == 1 and warnings[1]:find('No compatible workspaces', 1, true), 'debug must report an empty startup scan')
  unloading()
  print('Debug startup regression checks passed')
+ process.exit(0)
+end
+if scenario == 'stale-stamp' or scenario == 'fresh-stamp' then
+ local deadline = os.clock() + 8
+ while stampJob.posted == nil and os.clock() < deadline do task.wait(0.05) end
+ -- The window registered what it holds before it first polled.
+ local first = registrations[1]
+ assert(first and first.polls == 0, 'the plugin must register before its first poll')
+ local identity = first.body
+ assert(identity.placeId == 4242 and identity.gameId == 77 and identity.placeName == 'Game', 'identity names the place')
+ assert(identity.dataModel == 'edit', 'identity names the DataModel')
+ assert(identity.testModuleCount == 1 and identity.testModules[1] == 'a.test', 'identity lists the test modules only')
+ assert(identity.testRoots[1] == 'ReplicatedStorage.Tests', 'identity names the test root')
+ assert(identity.stamps[1] == OLD_STAMP, 'identity carries the synced build stamp')
+ if scenario == 'stale-stamp' then
+  assert(not stampJob.ran, 'a job for a build the place never synced must not run')
+  assert(type(stampJob.posted) == 'string' and stampJob.posted:sub(1, 15) == '@@LUNIT_STALE@@', 'stale must be reported: ' .. tostring(stampJob.posted))
+  assert(stampJob.posted:find('Studio "Game" has not synced the latest build (Rojo disconnected?)', 1, true), stampJob.posted)
+  assert(stampJob.posted:find('build old-build', 1, true) and stampJob.posted:find('not build new-build', 1, true), stampJob.posted)
+ else
+  assert(stampJob.ran and stampJob.posted == 'ran', 'once the build syncs in, the job runs: ' .. tostring(stampJob.posted))
+  -- The changed stamp is registered again, so VS Code sees the window current.
+  task.wait(1.7)
+  local last = registrations[#registrations].body
+  assert(#registrations >= 2 and last.stamps[1] == NEW_STAMP, 'a changed stamp must be registered again')
+ end
+ unloading()
+ print('Build stamp regression checks passed: ' .. scenario)
  process.exit(0)
 end
 if scenario == 'busy-job' then
