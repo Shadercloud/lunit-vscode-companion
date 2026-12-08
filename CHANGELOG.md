@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.12.0
+
+Long live-sync Studio runs reclaim what finished tests leave behind, and report it, instead of running Studio
+out of threads and memory partway through (about 17,500 tests in one session hit "Not enough resources to create
+a thread", then "not enough memory", which also dropped Rojo).
+
+### Added
+
+- **`lunit.studio.reclaim.enabled`** (default on). After each test and its `afterEach`, threads it started that
+  are still alive are cancelled, and render steps it bound through `@rbxts/services`' RunService are unbound.
+  New children it left in Workspace, StarterGui, ReplicatedStorage, ServerStorage, Lighting, SoundService or the
+  local PlayerGui are reported, or destroyed with **`lunit.studio.reclaim.instances`: `destroy`**. Anything
+  holding a script is never destroyed.
+- **`lunit.studio.reclaim.modules`** (default on). After each test module, it and the modules only it loaded
+  leave the run's require cache, so their module state (caches, fixtures, the class and its instances) can be
+  collected. The next test module loads them afresh, as a parallel Lune run does. RuntimeLib, `@rbxts/lunit`
+  and what they load stay shared (docs/live-sync.md lists what stays).
+- **`[lunit] LEAK` lines.** One per test or test module that left a thread, a render step or an instance
+  behind, naming it and what was left, and a total at the end of the run. **`lunit.studio.reclaim.failOnLeak`**
+  fails such a test.
+- **Memory lines.** **`lunit.studio.memoryLogEveryTests`** (default 500): Studio's total memory and the Lua heap
+  every N tests, after a test module where the heap grew 25 MB or more, and at the end of the run.
+- **Chunked runs.** **`lunit.studio.chunkSize`** or **`--chunk-size N`** splits a live-sync run into Studio jobs
+  of about N tests (whole test modules), run one after another in the same window with a pause for garbage
+  collection between them. Each takes a fresh snapshot of the place's scripts, and the results merge into one
+  report.
+
+### Fixed
+
+- The live-sync task shim no longer keeps every thread a run ever started (and everything those threads
+  reference) until the run ends. This applies with reclaim off too.
+
 ## 0.11.0
 
 Runs go to the right Roblox Studio window, and never against stale code. **Reinstall the Studio plugin**

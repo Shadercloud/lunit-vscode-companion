@@ -17,6 +17,8 @@ export interface CliRunRequest {
 	workers?: number;
 	/** With `via: 'studio'`, `--studio-place`: the PlaceId or place name of the Studio window to run in. */
 	studioPlace?: string;
+	/** With `via: 'studio'`, `--chunk-size`: split a live-sync run into Studio jobs of about this many tests. */
+	chunkSize?: number;
 }
 
 /**
@@ -717,6 +719,7 @@ export class LiveSyncBridge {
 					full: parsed.full === true,
 					workers: typeof parsed.workers === 'number' && Number.isInteger(parsed.workers) && parsed.workers > 0 ? parsed.workers : undefined,
 					studioPlace: typeof parsed.studioPlace === 'string' && parsed.studioPlace.trim() !== '' ? parsed.studioPlace.trim() : undefined,
+					chunkSize: typeof parsed.chunkSize === 'number' && Number.isInteger(parsed.chunkSize) && parsed.chunkSize >= 0 ? parsed.chunkSize : undefined,
 				};
 			} catch {
 				res.statusCode = 400;

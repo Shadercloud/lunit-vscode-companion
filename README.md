@@ -299,6 +299,37 @@ Notes:
   hand-written, non-compiled module roblox-ts ships (`RuntimeLib`), then uses `RuntimeLib.import`/
   `RuntimeLib.getModule` for everything else, exactly mirroring what compiled code does internally.
 
+#### Long live-sync runs: reclaiming what tests leave behind
+
+A live-sync run executes every test in one Studio session, so anything a test leaves behind stays for the rest
+of the run. Over thousands of tests that can exhaust Studio ("Not enough resources to create a thread", then
+"not enough memory", which also drops Rojo). With **`lunit.studio.reclaim.enabled`** (default on), the run cleans
+up as it goes:
+
+- **Threads.** After each test and its `afterEach`, threads the test started (through `task.spawn`/`defer`/
+  `delay` or `coroutine`) that are still alive are cancelled.
+- **Render steps.** Render steps a test bound through RunService as `@rbxts/services` hands it out, and never
+  unbound, are unbound. (`game:GetService("RunService")` called directly is not tracked.)
+- **Instances.** New children of Workspace, StarterGui, ReplicatedStorage, ServerStorage, Lighting, SoundService
+  and the local PlayerGui are reported (`lunit.studio.reclaim.instances`: `report`, the default), destroyed
+  (`destroy`), or ignored (`off`). Anything holding a script is never destroyed: it may be Rojo syncing the project.
+- **Modules** (`lunit.studio.reclaim.modules`, default on). After each test module, it and the modules only it
+  loaded leave the run's require cache, so their module-level state becomes collectable. The next test module
+  importing one loads it afresh, as a parallel Lune run already does. RuntimeLib, `@rbxts/lunit` and whatever
+  they load stay shared. Turn this off if a test module relies on module state another one set up.
+
+Each test that left something behind gets one line naming it and what was left, for example
+`[lunit] LEAK InventoryTests > dropsItem: 1 thread(s) still alive, cancelled (at Inventory.test:42)`, and the
+run ends with a count. **`lunit.studio.reclaim.failOnLeak`** fails such a test instead. Memory is logged every
+**`lunit.studio.memoryLogEveryTests`** tests (default 500), and after any test module where the Lua heap grew by
+25 MB or more, so you can see where it climbs.
+
+For runs too big for one session anyway, **`lunit.studio.chunkSize`** (or `--chunk-size N` on the command line)
+splits the run into several Studio jobs of about that many tests (whole test modules), one after another in the
+same window. Each job takes a fresh snapshot of the place's scripts, and Studio gets a pause to collect garbage
+in between. The results merge into one report. A chunked run runs the test modules VS Code discovered in the
+workspace; `lunit.studio.liveSync.timeoutSeconds` applies to each chunk.
+
 ### Choosing Lune vs. Studio per test
 
 Both profiles run every discovered test by default. Tag a test with `@Tag("Studio")` (class or method level)
@@ -502,6 +533,8 @@ installed version, so the path stays stable across extension updates. Options:
   test (`file`, `className`, `methodName`, `displayName`, `status`, `message`, `elapsedMs`) plus `counts`.
 - Exit code 0 = every test passed or was skipped, 1 = at least one failed or errored, 2 = the run couldn't be
   performed at all (the reason is printed), 130 = cancelled with Ctrl+C.
+- `--chunk-size N` (Studio) splits a long live-sync run into Studio jobs of about N tests each, merged into one
+  report; see [long live-sync runs](#long-live-sync-runs-reclaiming-what-tests-leave-behind).
 - `--studio-place <PlaceId|name>` runs in that Studio window when several are connected (overrides
   `lunit.studio.placeId`); `--list-studios` lists the connected windows and the one a run would use, and
   runs nothing. See [several Studio windows](#roblox-studio-profile) above.

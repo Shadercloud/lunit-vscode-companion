@@ -21,6 +21,34 @@ export interface LiveSyncJobOptions {
 	 * loads every test module.
 	 */
 	selectedModules?: readonly string[];
+	/**
+	 * With `selectedModules`, load exactly those modules, none when none of
+	 * them is in the place (a chunk of a chunked run), rather than all of them.
+	 */
+	strictModules?: boolean;
+	/** What the job reclaims after each test and test module; undefined reclaims nothing (the job as it was before reclaiming existed). */
+	reclaim?: ReclaimOptions;
+	/** Log Studio and Lua heap memory every this many tests (and where it climbs between modules); 0 or undefined: never. */
+	memoryLogEveryTests?: number;
+}
+
+/** See docs/live-sync.md, "Reclaiming what tests leave behind". */
+export interface ReclaimOptions {
+	/** Drop each finished test module, and the modules only it loaded, from the require cache. */
+	modules: boolean;
+	/** Cancel threads a test started that are still alive once it (and its afterEach) ended. */
+	threads: boolean;
+	/** Unbind render steps a test bound through @rbxts/services' RunService and never unbound. */
+	renderSteps: boolean;
+	/** New children of Workspace and the other services: destroy them, only report them, or ignore them. */
+	instances: 'destroy' | 'report' | 'off';
+	/** Fail a passing test that left something behind. */
+	failOnLeak: boolean;
+}
+
+/** The ReclaimOptions a setting value resolves to; anything unknown is "report". */
+export function instancePolicy(value: unknown): ReclaimOptions['instances'] {
+	return value === 'destroy' || value === 'off' ? value : 'report';
 }
 
 /** The ModuleScript name a test file compiles to: its basename without the source extension. */
@@ -55,6 +83,16 @@ local LOAD_TIMEOUT_SECONDS = ${seconds(options.loadTimeoutSeconds, 10, 0.05)}
 local SLOW_TEST_WARNING_SECONDS = ${seconds(options.slowTestWarningSeconds, 5, 0)}
 local TEST_TIMEOUT_SECONDS = ${seconds(options.testTimeoutSeconds, 120, 0.05)}
 local SELECTED_MODULES = ${selected}
+local STRICT_MODULES = ${options.strictModules ? 'true' : 'false'}
+-- What finished tests leave behind is reclaimed (see docs/live-sync.md):
+local RECLAIM_MODULES = ${options.reclaim?.modules ? 'true' : 'false'}
+local RECLAIM_THREADS = ${options.reclaim?.threads ? 'true' : 'false'}
+local RECLAIM_RENDER_STEPS = ${options.reclaim?.renderSteps ? 'true' : 'false'}
+local INSTANCE_POLICY = ${luauString(options.reclaim?.instances ?? 'off')}
+local FAIL_ON_LEAK = ${options.reclaim?.failOnLeak ? 'true' : 'false'}
+local MEMORY_LOG_EVERY = ${Math.max(0, Math.floor(options.memoryLogEveryTests ?? 0))}
+-- Between memory lines, a module boundary where the Lua heap grew this much gets one too.
+local MEMORY_CLIMB_MB = 25
 local started = os.clock()
 local root = Instance.new("Folder")
 root.Name = "LunitRun"
@@ -84,7 +122,13 @@ local skipped, skippedOrder = {}, {}
 local SKIPPED_REPORT_LIMIT = 5
 local globals, sharedGlobals = {}, {}
 local closed = false
-local threads = {}
+-- Weak: a finished (or forever-yielded, unreachable) thread is not kept
+-- alive, with everything it references, for the rest of a long run.
+local threads = setmetatable({}, { __mode = "k" })
+-- Reclaim state (see the LEAK helpers below), declared here for cleanup().
+-- importedBy: module -> the modules that import it. boundRenderSteps: render
+-- step name -> who bound it. currentModuleRecord: the test module running.
+local importedBy, boundRenderSteps, currentModuleRecord = {}, {}, nil
 -- Which running test owns a thread: set for each test's own thread (see
 -- runGuardedTest) and inherited by every thread created from one through the
 -- task/coroutine shims. A test that times out takes its threads with it, and
@@ -237,6 +281,10 @@ local function cleanup()
 	watchdogThread = nil
 	table.clear(globals)
 	table.clear(sharedGlobals)
+	for name, entry in boundRenderSteps do pcall(function() entry.real:UnbindFromRenderStep(name) end) end
+	table.clear(boundRenderSteps)
+	table.clear(importedBy)
+	currentModuleRecord = nil
 end
 owner.cleanup = cleanup
 -- The task/coroutine shims only *track* threads (for cleanup, and for the
@@ -251,6 +299,10 @@ local function adopt(thread)
 	if threadGuard[thread] == nil then
 		threadGuard[thread] = threadGuard[coroutine.running()]
 	end
+	-- The test's own threads, so the ones still alive when it ends can be
+	-- cancelled (RECLAIM_THREADS).
+	local guard = threadGuard[thread]
+	if guard and guard.threads then guard.threads[thread] = true end
 	return thread
 end
 -- An error raised in a shim fails the test that owns the calling thread, with
@@ -325,6 +377,11 @@ local function snapshot(instance)
 	return copy
 end
 local isolatedRequire
+-- RECLAIM_MODULES: which module imported which, and the modules the running
+-- test module loaded first, so finished ones can leave the require cache.
+local hookServices
+local importContext = setmetatable({}, { __mode = "k" })
+local runtimeCopy = nil
 local base = getfenv()
 -- task.cancel, task.wait and the rest stay the engine's own (table.clone).
 local isolatedTask = table.clone(task)
@@ -394,7 +451,7 @@ local function resolvePath(context, path)
 	if current == nil then error("isolation: missing require path " .. path, 0) end
 	return current
 end
-isolatedRequire = function(target)
+isolatedRequire = function(target, importer)
 	if closed then error("isolation: run has ended") end
 	if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
 		error("isolation: only snapshotted ModuleScript imports are supported (no asset require); received " .. typeof(target) .. " " .. tostring(target), 0)
@@ -402,6 +459,13 @@ isolatedRequire = function(target)
 	-- Absolute game:GetService paths still return real Instances. Canonicalize
 	-- their module targets here; never fall back to Roblox's session cache.
 	local module = copies[target] or target
+	if RECLAIM_MODULES and importer ~= nil then
+		-- An import through RuntimeLib's own require is the importing script's.
+		if importer == runtimeCopy then importer = importContext[coroutine.running()] or importer end
+		local set = importedBy[module]
+		if set == nil then set = {} importedBy[module] = set end
+		set[importer] = true
+	end
 	if sources[module] == nil then
 		-- A module the pre-pass had to leave out is only an error once something
 		-- actually imports it -- report it here, against the importer, with the
@@ -422,12 +486,13 @@ isolatedRequire = function(target)
 	end
 	loading[module] = coroutine.running()
 	table.insert(loadOrder, module)
+	if RECLAIM_MODULES and currentModuleRecord then table.insert(currentModuleRecord.loaded, module) end
 	local ok, value = pcall(function()
 		local fn, err = loadstring(sources[module], "=" .. module:GetFullName())
 		if not fn then error(err) end
 		local env = setmetatable({
 			script = module, require = function(target)
-				return isolatedRequire(type(target) == "string" and resolvePath(module, target) or target)
+				return isolatedRequire(type(target) == "string" and resolvePath(module, target) or target, module)
 			end, _G = globals, shared = sharedGlobals,
 			task = isolatedTask, coroutine = isolatedCoroutine,
 			spawn = legacySpawn, delay = isolatedTask.delay,
@@ -436,6 +501,7 @@ isolatedRequire = function(target)
 		local result = table.pack(fn())
 		-- A single nil is a valid cached export (e.g. UI Labs type modules).
 		if result.n ~= 1 then error("ModuleScript must return exactly one value; got " .. result.n, 0) end
+		if RECLAIM_RENDER_STEPS then hookServices(module, result[1]) end
 		return result[1]
 	end)
 	loading[module] = nil
@@ -464,6 +530,7 @@ local LIVE_RESULT_MARKER = "${LIVE_RESULT_MARKER}"
 -- cancelled and the failure is raised on Lunit's thread, where Lunit records
 -- it, runs afterEach and moves on to the next test. A bridge error in one of
 -- the test's threads (see shim) fails it the same way, at once.
+local currentGuard = nil
 local function isPromise(value)
 	return type(value) == "table" and type(value.await) == "function" and type(value.andThen) == "function"
 end
@@ -478,7 +545,9 @@ local function yieldedAt(trace)
 	return table.concat(frames, " <- ")
 end
 local function runGuardedTest(original, instance, ...)
-	local guard = {}
+	local guard = { threads = setmetatable({}, { __mode = "k" }) }
+	-- The test's hooks sweep what this guard owns once the test has ended.
+	currentGuard = guard
 	local status, value = boundedWith(TEST_TIMEOUT_SECONDS, guard, function(...)
 		local result = original(instance, ...)
 		if isPromise(result) then
@@ -515,11 +584,235 @@ local function guardTests(cls)
 		end
 	end
 end
+-- What a test (or a test module) leaves behind: threads still alive, render
+-- steps still bound, new children of the services below. Each is reclaimed
+-- per the settings and reported on one "[lunit] LEAK" line, so it can be fixed
+-- at the source.
+local leakTotals = { tests = 0, modules = 0, threads = 0, renderSteps = 0, instances = 0 }
+local LEAK_CONTAINERS = { "Workspace", "StarterGui", "ReplicatedStorage", "ServerStorage", "Lighting", "SoundService" }
+local containers = {}
+local reportedInstances = setmetatable({}, { __mode = "k" })
+local function findContainers()
+	table.clear(containers)
+	for _, name in LEAK_CONTAINERS do
+		local ok, service = pcall(function() return game:GetService(name) end)
+		if not ok or typeof(service) ~= "Instance" then service = game:FindFirstChild(name) end
+		if service then table.insert(containers, service) end
+	end
+	pcall(function()
+		local player = game:GetService("Players").LocalPlayer
+		local gui = player and player:FindFirstChildOfClass("PlayerGui")
+		if gui then table.insert(containers, gui) end
+	end)
+end
+local function snapshotContainers()
+	local seen = {}
+	for _, container in containers do
+		local ok, children = pcall(function() return container:GetChildren() end)
+		if ok then for _, child in children do seen[child] = true end end
+	end
+	return seen
+end
+-- Never touch anything that holds code: it may be the live-synced project
+-- tree (Rojo adding a script mid-run), not something a test made.
+local function holdsScripts(instance)
+	local ok, result = pcall(function()
+		if instance:IsA("LuaSourceContainer") then return true end
+		for _, descendant in instance:GetDescendants() do
+			if descendant:IsA("LuaSourceContainer") then return true end
+		end
+		return false
+	end)
+	return not ok or result
+end
+local function sweepInstances(before, leaks)
+	if before == nil then return end
+	for _, container in containers do
+		local ok, children = pcall(function() return container:GetChildren() end)
+		if ok then
+			local names, count = {}, 0
+			for _, child in children do
+				if not before[child] and not reportedInstances[child] then
+					reportedInstances[child] = true
+					count += 1
+					local label = child.ClassName .. ' "' .. child.Name .. '"'
+					if holdsScripts(child) then
+						label ..= " (kept: holds scripts)"
+					elseif INSTANCE_POLICY == "destroy" then
+						if pcall(function() child:Destroy() end) then label ..= " (destroyed)" end
+					end
+					if #names < 3 then table.insert(names, label) end
+				end
+			end
+			if count > 0 then
+				leakTotals.instances += count
+				table.insert(leaks, count .. " instance(s) in " .. container.Name .. ": " .. table.concat(names, ", ")
+					.. (count > #names and ", ..." or ""))
+			end
+		end
+	end
+end
+local function sweepThreads(set, leaks)
+	if not RECLAIM_THREADS or set == nil then return end
+	local alive, where = 0, {}
+	for thread in set do
+		if thread ~= coroutine.running() and coroutine.status(thread) ~= "dead" then
+			alive += 1
+			if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
+			pcall(task.cancel, thread)
+		end
+	end
+	table.clear(set)
+	if alive > 0 then
+		leakTotals.threads += alive
+		table.insert(leaks, alive .. " thread(s) still alive, cancelled (at " .. table.concat(where, "; ") .. ")")
+	end
+end
+-- Render steps bound through RunService as @rbxts/services hands it out,
+-- by name, with the test (guard) or test module (record) that bound them.
+local function renderStepOwner()
+	return threadGuard[coroutine.running()] or currentModuleRecord or false
+end
+local function proxyRunService(real)
+	local proxy
+	proxy = setmetatable({}, {
+		__index = function(_, key)
+			if key == "BindToRenderStep" then
+				return function(_, name, ...)
+					local result = real:BindToRenderStep(name, ...)
+					boundRenderSteps[name] = { owner = renderStepOwner(), real = real }
+					return result
+				end
+			elseif key == "UnbindFromRenderStep" then
+				return function(_, name, ...)
+					boundRenderSteps[name] = nil
+					return real:UnbindFromRenderStep(name, ...)
+				end
+			end
+			local value = real[key]
+			if type(value) == "function" then
+				return function(self, ...)
+					if self == proxy then self = real end
+					return value(self, ...)
+				end
+			end
+			return value
+		end,
+		__newindex = function(_, key, value) real[key] = value end,
+		__tostring = function() return tostring(real) end,
+	})
+	return proxy
+end
+-- roblox-ts code reaches RunService through @rbxts/services, which caches
+-- each service on its table the first time it is asked for. Hand out the
+-- tracking RunService there instead. (game:GetService("RunService") called
+-- directly is not tracked.)
+hookServices = function(module, exports)
+	if type(exports) ~= "table" or module.Name ~= "services" or module.Parent == nil or module.Parent.Name ~= "@rbxts" then return end
+	pcall(function()
+		local existing = rawget(exports, "RunService")
+		if existing ~= nil then
+			rawset(exports, "RunService", proxyRunService(existing))
+			return
+		end
+		local meta = getmetatable(exports)
+		if type(meta) ~= "table" then return end
+		local index = meta.__index
+		meta.__index = function(self, name)
+			local value
+			if type(index) == "function" then value = index(self, name) elseif type(index) == "table" then value = index[name] end
+			if name == "RunService" and value ~= nil then
+				value = proxyRunService(value)
+				rawset(self, name, value)
+			end
+			return value
+		end
+	end)
+end
+local function sweepRenderSteps(owner, leaks)
+	if not RECLAIM_RENDER_STEPS then return end
+	local names = {}
+	for name, entry in boundRenderSteps do
+		if entry.owner == owner then
+			boundRenderSteps[name] = nil
+			pcall(function() entry.real:UnbindFromRenderStep(name) end)
+			table.insert(names, '"' .. tostring(name) .. '"')
+		end
+	end
+	if #names > 0 then
+		leakTotals.renderSteps += #names
+		table.insert(leaks, #names .. " render step(s) still bound, unbound: " .. table.concat(names, ", "))
+	end
+end
+local testsRun, lastMemoryHeapMb = 0, nil
+local function heapMb()
+	local ok, kb = pcall(collectgarbage, "count")
+	if not ok or type(kb) ~= "number" then ok, kb = pcall(gcinfo) end
+	return (ok and type(kb) == "number") and kb / 1024 or nil
+end
+local function memoryLine(where)
+	local heap = heapMb()
+	local totalOk, total = pcall(function() return game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+	if heap then lastMemoryHeapMb = heap end
+	log(string.format("memory %s: total %s, Lua heap %s", where,
+		(totalOk and type(total) == "number") and string.format("%.1f MB", total) or "n/a",
+		heap and string.format("%.1f MB", heap) or "n/a"))
+end
+-- After a test module: the modules it loaded first leave the require cache,
+-- so their module-level state (caches, fixtures, the test class and its
+-- instances) can be collected. A module that something loaded earlier (and
+-- kept) also imports is kept, with everything it imports: dropping it would
+-- give later tests a second copy of it.
+local function evictModules(record)
+	local evictable = { [record.module] = true }
+	for _, module in record.loaded do evictable[module] = true end
+	local changed = true
+	while changed do
+		changed = false
+		for module in evictable do
+			for importer in importedBy[module] or {} do
+				if not evictable[importer] and importer ~= runtimeCopy then
+					evictable[module] = nil
+					changed = true
+					break
+				end
+			end
+		end
+	end
+	for module in evictable do
+		cache[module] = nil
+		importedBy[module] = nil
+	end
+	for _, importers in importedBy do
+		for importer in importers do
+			if evictable[importer] then importers[importer] = nil end
+		end
+	end
+end
+local function finishModule(record, original)
+	currentModuleRecord = nil
+	local leaks = {}
+	sweepRenderSteps(record, leaks)
+	sweepInstances(record.instances, leaks)
+	if #leaks > 0 then
+		leakTotals.modules += 1
+		log("LEAK " .. displayName(original) .. " (module load, BeforeAll or AfterAll): " .. table.concat(leaks, "; "))
+	end
+	if RECLAIM_MODULES then evictModules(record) end
+	if MEMORY_LOG_EVERY > 0 then
+		local heap = heapMb()
+		if heap and lastMemoryHeapMb and heap - lastMemoryHeapMb >= MEMORY_CLIMB_MB then
+			memoryLine("after module " .. original.Name)
+		end
+	end
+end
 local function testHooks(className)
 	local testStarted = os.clock()
+	local instancesBefore = nil
 	return {
 		onTestStart = function(label)
 			lunitYieldBetweenClasses()
+			if INSTANCE_POLICY ~= "off" then instancesBefore = snapshotContainers() end
 			owner.currentTest = className .. " > " .. tostring(label)
 			table.insert(LUNIT_OUTPUT_BUFFER, LIVE_START_MARKER .. lunitB64Encode(className) .. "\\t" .. lunitB64Encode(label))
 			testStarted = os.clock()
@@ -529,6 +822,30 @@ local function testHooks(className)
 		onTestEnd = function(label, testResult)
 			local took = os.clock() - testStarted
 			owner.currentTest = nil
+			-- Runs after the test's afterEach: what is still here was left behind.
+			local leaks = {}
+			local guard = currentGuard
+			currentGuard = nil
+			if guard then
+				sweepThreads(guard.threads, leaks)
+				sweepRenderSteps(guard, leaks)
+			end
+			if INSTANCE_POLICY ~= "off" then
+				sweepInstances(instancesBefore, leaks)
+				instancesBefore = nil
+			end
+			if #leaks > 0 then
+				leakTotals.tests += 1
+				log("LEAK " .. className .. " > " .. tostring(label) .. ": " .. table.concat(leaks, "; "))
+				if FAIL_ON_LEAK and type(testResult) == "table" and testResult.passed and not testResult.skipped then
+					testResult.passed = false
+					testResult.errorMessage = "left something behind (lunit.studio.reclaim.failOnLeak): " .. table.concat(leaks, "; ")
+				end
+			end
+			testsRun += 1
+			if MEMORY_LOG_EVERY > 0 and testsRun % MEMORY_LOG_EVERY == 0 then
+				memoryLine("after " .. testsRun .. " test(s), in " .. className)
+			end
 			if type(testResult) == "table" then
 				local status = testResult.skipped and "skipped" or (testResult.passed and "passed" or "failed")
 				table.insert(LUNIT_OUTPUT_BUFFER, LIVE_RESULT_MARKER .. table.concat({
@@ -588,7 +905,7 @@ local ok, failure = xpcall(function()
 		for _, test in tests do
 			if SELECTED_MODULES[test.Name] then table.insert(narrowed, test) end
 		end
-		if #narrowed > 0 then
+		if #narrowed > 0 or STRICT_MODULES then
 			if #narrowed < #tests then
 				log("loading " .. #narrowed .. " of " .. #tests .. " test module(s): the ones holding the selected tests.")
 			end
@@ -692,6 +1009,8 @@ local ok, failure = xpcall(function()
 				.. tostring(skipped[required] or "it is outside the snapshot"))
 		end
 	end
+	runtimeCopy = copies[runtimes[1]]
+	if INSTANCE_POLICY ~= "off" then findContainers() end
 	local loadStart = os.clock()
 	local runtimeLoaded, runtime = boundedLoad(runtimes[1]:GetFullName(), isolatedRequire, runtimes[1])
 	if not runtimeLoaded then error(runtime, 0) end
@@ -715,7 +1034,17 @@ local ok, failure = xpcall(function()
 				current = child
 			end
 		end
-		return import(copies[context] or context, resolved, ...)
+		if not RECLAIM_MODULES then
+			return import(copies[context] or context, resolved, ...)
+		end
+		-- Remember whose import this is, for the require it makes.
+		local thread = coroutine.running()
+		local previous = importContext[thread]
+		importContext[thread] = copies[context] or context
+		local result = table.pack(pcall(import, copies[context] or context, resolved, ...))
+		importContext[thread] = previous
+		if not result[1] then error(result[2], 0) end
+		return table.unpack(result, 2, result.n)
 	end
 	local lunitLoaded, lunit = boundedLoad("@rbxts/lunit", runtime.import, copies[runtimes[1]], copies[framework])
 	if not lunitLoaded then error(lunit, 0) end
@@ -735,6 +1064,11 @@ local ok, failure = xpcall(function()
 		-- to load, never quietly dropped from the results.
 		local loaded, cls
 		local copy = copies[original]
+		local record = nil
+		if RECLAIM_MODULES or RECLAIM_RENDER_STEPS or INSTANCE_POLICY ~= "off" then
+			record = { module = copy, loaded = {}, instances = INSTANCE_POLICY ~= "off" and snapshotContainers() or nil }
+			currentModuleRecord = record
+		end
 		if copy ~= nil and lunitSourceHasClassTag(sources[copy]) then
 			-- Class-level @Tag("Lune"): never loaded.
 			classesLeftOut += 1
@@ -771,6 +1105,7 @@ local ok, failure = xpcall(function()
 				lunitYieldBetweenClasses()
 			end
 		end
+		if record then finishModule(record, original) end
 	end
 	if classesLeftOut > 0 or testsLeftOut > 0 then
 		log("left out " .. classesLeftOut .. " " .. LUNIT_EXCLUDED_TAG .. "-tagged test class(es) and "
@@ -779,6 +1114,11 @@ local ok, failure = xpcall(function()
 	if slowLeftOut > 0 then log(lunitSlowLeftOutNote(slowLeftOut)) end
 end, debug.traceback)
 if not ok then log("ERROR: " .. tostring(failure)) end
+if leakTotals.tests + leakTotals.modules > 0 then
+	log(string.format("leaks: %d test(s) and %d test module(s) left something behind: %d thread(s), %d render step(s), %d instance(s). Fix them at the source; see the LEAK lines.",
+		leakTotals.tests, leakTotals.modules, leakTotals.threads, leakTotals.renderSteps, leakTotals.instances))
+end
+if MEMORY_LOG_EVERY > 0 and testsRun >= MEMORY_LOG_EVERY then memoryLine("at the end of the run (" .. testsRun .. " tests)") end
 local cleanupStart = os.clock()
 -- Promise awaiters can resume this job synchronously inside _resolve. Yield
 -- out of that resume stack before closing the environment: the resolver still

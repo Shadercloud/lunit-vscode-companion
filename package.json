@@ -2,7 +2,7 @@
   "name": "vscode-lunit-companion",
   "displayName": "Lunit Test Companion",
   "description": "Discover and run @rbxts/lunit tests from VS Code's Test Explorer.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "ShaderCloud",
   "author": "ShaderCloud",
   "license": "MIT",
@@ -220,6 +220,48 @@
           ],
           "default": "",
           "markdownDescription": "Live-sync: the Roblox Studio window to run tests in when several are connected (for example a Lobby place and a Game place from the same Rojo repo), by its PlaceId or place name. Empty picks the one window that holds the tests, and fails, listing the windows, when several do. The command line's `--studio-place` overrides this for one run; `--list-studios` shows the connected windows."
+        },
+        "lunit.studio.reclaim.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Live-sync: reclaim what each finished test and test module leaves behind, so a long Studio run does not run out of memory or threads. After each test (and its `afterEach`), threads it started that are still alive are cancelled, and render steps it bound through `@rbxts/services`' RunService are unbound. After each test module, it and the modules only it loaded leave the require cache. Each test that left something behind gets a `[lunit] LEAK` line, and the run ends with a count. Off: nothing is reclaimed or reported, as before. See `lunit.studio.reclaim.instances` and `lunit.studio.reclaim.failOnLeak`."
+        },
+        "lunit.studio.reclaim.modules": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Live-sync, with `lunit.studio.reclaim.enabled`: after each test module, drop it and the modules only it loaded from the run's require cache, so their module-level state (caches, fixtures, the test class) can be collected. The next test module that imports one of those modules loads it afresh, as a parallel Lune run already does. RuntimeLib, `@rbxts/lunit` and what they load stay shared. Turn this off if test modules rely on module state another test module set up."
+        },
+        "lunit.studio.reclaim.instances": {
+          "type": "string",
+          "enum": [
+            "report",
+            "destroy",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Report new children a test or test module left in Workspace, StarterGui, ReplicatedStorage, ServerStorage, Lighting, SoundService or the local PlayerGui, without touching them.",
+            "Report them and destroy them. Anything that holds a script is never destroyed: it may be Rojo syncing the project.",
+            "Do not look at instances."
+          ],
+          "default": "report",
+          "markdownDescription": "Live-sync, with `lunit.studio.reclaim.enabled`: what to do with instances a test leaves in the services."
+        },
+        "lunit.studio.reclaim.failOnLeak": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Live-sync, with `lunit.studio.reclaim.enabled`: fail a passing test that left a thread, a render step or an instance behind, with what it left as the message."
+        },
+        "lunit.studio.memoryLogEveryTests": {
+          "type": "integer",
+          "default": 500,
+          "minimum": 0,
+          "markdownDescription": "Live-sync: log Studio's total memory (`Stats:GetTotalMemoryUsageMb()`) and the Lua heap every this many tests, after a test module where the heap grew by 25 MB or more, and at the end of a run that reached this many tests. `0` turns it off."
+        },
+        "lunit.studio.chunkSize": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "Live-sync: split a run into several Studio jobs of about this many tests each (whole test modules, never split), one after another in the same Studio window, with a pause between them for Studio to collect garbage. Each job takes a fresh snapshot of the place's scripts. Results merge into one report. `0` runs everything as one job. The command line's `--chunk-size N` overrides it for one run."
         },
         "lunit.studio.quitAfterExecution": {
           "type": "boolean",

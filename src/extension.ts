@@ -534,6 +534,7 @@ async function runFromCli(
 			explicitTests: false,
 			workers: request.workers,
 			studioPlace: request.studioPlace,
+			chunkSize: request.chunkSize,
 		});
 	} finally {
 		cliRunInProgress = false;
@@ -806,6 +807,8 @@ interface ExecuteRunOptions {
 	workers?: number;
 	/** Studio only: the command line's `--studio-place`, the Studio window to run in. */
 	studioPlace?: string;
+	/** Studio only: the command line's `--chunk-size`. */
+	chunkSize?: number;
 }
 
 async function executeRun(
@@ -1033,6 +1036,7 @@ async function executeRun(
 			place: options.studioPlace,
 			runFiles: identities.map((identity) => identity.file),
 			allFiles: [...allFiles],
+			chunkSize: options.chunkSize,
 		});
 	} catch (err) {
 		const message = failRun(err);

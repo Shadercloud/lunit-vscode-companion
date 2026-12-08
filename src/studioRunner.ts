@@ -373,6 +373,48 @@ export interface StudioRouting {
 	runFiles?: readonly string[];
 	/** Files of every test in the workspace (the test root). */
 	allFiles?: readonly string[];
+	/** `--chunk-size`: overrides lunit.studio.chunkSize for this run. */
+	chunkSize?: number;
+}
+
+/** Pause between the jobs of a chunked run; a setting-free knob for tests. */
+export const liveSyncTiming = { chunkPauseMs: 2000 };
+
+export interface LiveSyncJobPlan {
+	/** The test modules this job loads; undefined loads every one in the place (a whole, unchunked run). */
+	modules?: string[];
+	/** Load exactly `modules`, even none of them. */
+	strict: boolean;
+	tests: number;
+}
+
+/**
+ * The Studio jobs a live-sync run is split into: one, unless `chunkSize` is
+ * set and the run has more tests than that. Then whole test modules, in the
+ * order the run lists them, go into jobs of about `chunkSize` tests each.
+ * `runFiles` names each test's file once per test.
+ */
+export function planLiveSyncJobs(chunkSize: number, runFiles: readonly string[] | undefined, selectedModules?: ReadonlySet<string>): LiveSyncJobPlan[] {
+	const single: LiveSyncJobPlan[] = [{ modules: selectedModules ? [...selectedModules] : undefined, strict: false, tests: runFiles?.length ?? 0 }];
+	if (!(chunkSize > 0) || !runFiles || runFiles.length <= chunkSize) {
+		return single;
+	}
+	const counts = new Map<string, number>();
+	for (const file of runFiles) {
+		const module = moduleNameForTestFile(file);
+		counts.set(module, (counts.get(module) ?? 0) + 1);
+	}
+	const jobs: LiveSyncJobPlan[] = [];
+	let current: LiveSyncJobPlan | undefined;
+	for (const [module, tests] of counts) {
+		if (!current || (current.tests > 0 && current.tests + tests > chunkSize)) {
+			current = { modules: [], strict: true, tests: 0 };
+			jobs.push(current);
+		}
+		current.modules!.push(module);
+		current.tests += tests;
+	}
+	return jobs.length > 1 ? jobs : single;
 }
 
 function failedOutcome(message: string): RunOutcome {
@@ -467,35 +509,72 @@ async function runViaLiveSync(
 	}
 	const stampTimeoutSeconds = Math.max(1, config.studio.liveSync.syncTimeoutSeconds);
 
-	try {
-		// The job bounds itself (load timeout per module, whole-run watchdog at
-		// timeoutSeconds) and reports what it got through, so VS Code waits a
-		// little longer than the job's own deadline for that report.
-		const output = await bridge.runJob(
-			buildLiveSyncJobScript({
-				selection,
-				slow,
-				deadlineSeconds: config.studio.liveSync.timeoutSeconds,
-				loadTimeoutSeconds: config.studio.liveSync.loadTimeoutSeconds,
-				slowTestWarningSeconds: config.studio.slowTestWarningSeconds,
-				testTimeoutSeconds: config.studio.testTimeoutSeconds,
-				selectedModules: selectedModules ? [...selectedModules] : undefined,
-			}),
-			(config.studio.liveSync.timeoutSeconds + LIVE_SYNC_REPORT_GRACE_SECONDS + (stamp !== undefined ? stampTimeoutSeconds : 0)) * 1000,
-			token,
-			{
-				target: choice.kind === 'chosen' ? choice.studio.session : undefined,
-				stamp,
-				stampTimeoutSeconds,
-				testTimeoutMs: config.studio.testTimeoutSeconds * 1000,
-				onLines: live ? (lines) => {
-					for (const line of lines) {
-						const event = parseLiveLine(line);
-						if (event) { live.event(event); }
-					}
-				} : undefined,
-			},
-		);
+	const jobs = planLiveSyncJobs(routing.chunkSize ?? config.studio.chunkSize, routing.runFiles, selectedModules);
+	const outputs: string[] = [];
+	for (const [index, job] of jobs.entries()) {
+		if (jobs.length > 1) {
+			if (index > 0) {
+				// The previous job has cleaned up and dropped everything it held.
+				onOutput('[lunit] letting Studio collect garbage before the next chunk...\n');
+				await new Promise((resolve) => setTimeout(resolve, liveSyncTiming.chunkPauseMs));
+				if (token.isCancellationRequested) {
+					return { code: null, output: '', timedOut: false, cancelled: true };
+				}
+			}
+			onOutput(`[lunit] chunk ${index + 1}/${jobs.length}: ${job.modules?.length ?? 0} test module(s), ${job.tests} test(s)\n`);
+		}
+		let output: string;
+		try {
+			// The job bounds itself (load timeout per module, whole-run watchdog at
+			// timeoutSeconds) and reports what it got through, so VS Code waits a
+			// little longer than the job's own deadline for that report.
+			output = await bridge.runJob(
+				buildLiveSyncJobScript({
+					selection,
+					slow,
+					deadlineSeconds: config.studio.liveSync.timeoutSeconds,
+					loadTimeoutSeconds: config.studio.liveSync.loadTimeoutSeconds,
+					slowTestWarningSeconds: config.studio.slowTestWarningSeconds,
+					testTimeoutSeconds: config.studio.testTimeoutSeconds,
+					selectedModules: job.modules,
+					strictModules: job.strict,
+					reclaim: config.studio.reclaim.enabled
+						? { modules: config.studio.reclaim.modules, threads: true, renderSteps: true, instances: config.studio.reclaim.instances, failOnLeak: config.studio.reclaim.failOnLeak }
+						: undefined,
+					memoryLogEveryTests: config.studio.memoryLogEveryTests,
+				}),
+				(config.studio.liveSync.timeoutSeconds + LIVE_SYNC_REPORT_GRACE_SECONDS + (stamp !== undefined ? stampTimeoutSeconds : 0)) * 1000,
+				token,
+				{
+					target: choice.kind === 'chosen' ? choice.studio.session : undefined,
+					stamp,
+					stampTimeoutSeconds,
+					testTimeoutMs: config.studio.testTimeoutSeconds * 1000,
+					onLines: live ? (lines) => {
+						for (const line of lines) {
+							const event = parseLiveLine(line);
+							if (event) { live.event(event); }
+						}
+					} : undefined,
+				},
+			);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (message === 'cancelled') {
+				return { code: null, output: '', timedOut: false, cancelled: true };
+			}
+			const earlier = outputs.length > 0 ? `${outputs.join('\n')}\n` : '';
+			if (err instanceof LiveSyncReleasedError) {
+				// Released partway: keep every result Studio streamed before the
+				// release (and every earlier chunk's); only the tests that never
+				// reported get the reason.
+				const output = err.partialOutput ? `${err.partialOutput}\n` : '';
+				onOutput(`${output}\n[lunit] ${message}\n`);
+				return { code: 1, output: `${earlier}${output}[lunit] ERROR: ${message}`, timedOut: false, cancelled: false, unfinishedMessage: err.unfinishedReason };
+			}
+			onOutput(`\n[lunit] ${message}\n`);
+			return { code: null, output: `${earlier}${message}`, timedOut: message.includes('timed out'), cancelled: false };
+		}
 		if (output.startsWith(STALE_MARKER)) {
 			// The window never showed this build: nothing ran there.
 			const message = `[lunit] ERROR: ${output.slice(STALE_MARKER.length).trim()}`;
@@ -503,23 +582,15 @@ async function runViaLiveSync(
 			return failedOutcome(message);
 		}
 		onOutput(output + '\n');
-		const anyFailed = output.includes('[lunit] ERROR:') || parseResultLines(output).some((r) => r.status === 'failed');
-		return { code: anyFailed ? 1 : 0, output, timedOut: false, cancelled: false };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (message === 'cancelled') {
-			return { code: null, output: '', timedOut: false, cancelled: true };
-		}
-		if (err instanceof LiveSyncReleasedError) {
-			// Released partway: keep every result Studio streamed before the
-			// release; only the tests that never reported get the reason.
-			const output = err.partialOutput ? `${err.partialOutput}\n` : '';
-			onOutput(`${output}\n[lunit] ${message}\n`);
-			return { code: 1, output: `${output}[lunit] ERROR: ${message}`, timedOut: false, cancelled: false, unfinishedMessage: err.unfinishedReason };
-		}
-		onOutput(`\n[lunit] ${message}\n`);
-		return { code: null, output: message, timedOut: message.includes('timed out'), cancelled: false };
+		outputs.push(output);
 	}
+	const output = outputs.join('\n');
+	if (jobs.length > 1) {
+		const leaks = output.split('\n').filter((line) => line.startsWith('[lunit] LEAK ')).length;
+		onOutput(`[lunit] ran ${jobs.length} chunks.${leaks > 0 ? ` ${leaks} test(s) or test module(s) left something behind across them; see the LEAK lines.` : ''}\n`);
+	}
+	const anyFailed = output.includes('[lunit] ERROR:') || parseResultLines(output).some((r) => r.status === 'failed');
+	return { code: anyFailed ? 1 : 0, output, timedOut: false, cancelled: false };
 }
 
 /**

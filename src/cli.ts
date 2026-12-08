@@ -80,6 +80,8 @@ interface CliArgs {
 	studioPlace?: string;
 	/** --list-studios: show the connected Studio windows and where a run would go, then exit. */
 	listStudios: boolean;
+	/** --chunk-size: split a live-sync Studio run into jobs of about this many tests (0: one job). */
+	chunkSize?: number;
 	help: boolean;
 	filters: string[];
 }
@@ -96,6 +98,9 @@ Options:
                     in the one with this PlaceId or place name. Overrides lunit.studio.placeId.
                     Without it, the run goes to the one window holding the tests, and fails,
                     listing the windows, when that is not clear.
+  --chunk-size <n>  Studio only: split a live-sync run into Studio jobs of about n tests each (whole
+                    test modules), one after another, merged into one report. 0 runs one job.
+                    Overrides lunit.studio.chunkSize. For very long runs that exhaust Studio.
   --list-studios    List the Studio windows connected to this workspace's VS Code window (place,
                     PlaceId, test modules, Rojo state) and the one a run would use; runs nothing.
   --lune            Run headlessly with Lune -- same as "Run with Lune". Leaves out tests
@@ -180,6 +185,14 @@ function parseArgs(argv: string[]): CliArgs {
 				args.studioPlace = value;
 				break;
 			}
+			case '--chunk-size': {
+				const value = takeValue();
+				if (!/^\d+$/.test(value)) {
+					throw new Error('--chunk-size must be a whole number of tests (0 runs one job)');
+				}
+				args.chunkSize = Number(value);
+				break;
+			}
 			case '--list-studios':
 				args.listStudios = true;
 				break;
@@ -213,6 +226,9 @@ function parseArgs(argv: string[]): CliArgs {
 	}
 	if (args.workers !== undefined && args.via !== 'lune') {
 		throw new Error('--workers applies to the Lune profile; add --lune (or --full)');
+	}
+	if (args.chunkSize !== undefined && args.via !== 'studio') {
+		throw new Error('--chunk-size splits a Roblox Studio run; it cannot be combined with --lune or --full');
 	}
 	if (args.studioPlace !== undefined && args.via !== 'studio') {
 		throw new Error('--studio-place picks a Roblox Studio window; it cannot be combined with --lune or --full');
@@ -769,6 +785,7 @@ async function runStandalone(
 							place: args.studioPlace,
 							runFiles: leaves.map((leaf) => leaf.file),
 							allFiles: all.filter((leaf) => runsUnder(leaf.tags, 'studio')).map((leaf) => leaf.file),
+							chunkSize: args.chunkSize,
 						},
 					);
 	} catch (err) {
@@ -884,7 +901,7 @@ async function main(): Promise<number> {
 		const result: ExtensionRunResult = target || args.port !== undefined || discovered.length === 0
 			? await runThroughExtension(
 					target?.port ?? port,
-					{ cwd: args.workspace ?? cwd, via: args.via, filters: args.filters, full: args.full, workers: args.workers, studioPlace: args.studioPlace },
+					{ cwd: args.workspace ?? cwd, via: args.via, filters: args.filters, full: args.full, workers: args.workers, studioPlace: args.studioPlace, chunkSize: args.chunkSize },
 					live,
 					cancel,
 					target?.instanceId,

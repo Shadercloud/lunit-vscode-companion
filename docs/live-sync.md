@@ -214,6 +214,79 @@ A snapshot holds the source present in Studio at snapshot time, which on its own
 does not prove Rojo has finished syncing. Since 0.11.0 the build stamp does: see
 below.
 
+## Reclaiming what tests leave behind
+
+One job runs every test in one Studio session, so whatever a test leaves alive
+stays alive for the rest of the run. At around 17,500 tests that exhausted
+Studio: render-step callbacks could no longer get a thread, then memory ran out
+(and Rojo disconnected). Lune never sees this, since each block is a short-lived
+process. With `lunit.studio.reclaim.enabled` the job (liveSyncScriptTemplate.ts)
+reclaims as it goes. Off, the job is built exactly as before, except for one
+change that is always on: the shim's thread registry is weak-keyed, so a
+finished thread (with everything it references) is no longer kept for the run.
+
+**Ownership.** Each test method already runs on its own thread with a guard
+(the per-test timeout). Every thread created through the task/coroutine shims
+inherits its creator's guard, and the guard now keeps a weak set of them. The
+test's `onTestEnd` hook runs after Lunit has run `afterEach`, so anything still
+owned there was left behind.
+
+- **Threads.** Alive threads in the guard's set are cancelled; the LEAK line
+  names where the first two were suspended.
+- **Render steps.** When `@rbxts/services` loads, the job hooks its lazy
+  `__index` so `Services.RunService` is a proxy: `BindToRenderStep` records the
+  name with the binding test's guard (or the running test module),
+  `UnbindFromRenderStep` forgets it, and everything else is forwarded to the
+  real RunService. Unbound when the owner ends, and at cleanup. A direct
+  `game:GetService("RunService")` is not proxied, because handing user code a
+  proxied `game` breaks `IsDescendantOf(game)` and the like.
+- **Instances.** The children of Workspace, StarterGui, ReplicatedStorage,
+  ServerStorage, Lighting, SoundService and the local PlayerGui are recorded at
+  each test start and each test module start. New ones at the end are the
+  test's (or, for the module, its load, BeforeAll and AfterAll). Each is reported
+  once. With `destroy` it is destroyed, unless it is or holds a
+  LuaSourceContainer, which may be Rojo syncing the project mid-run; that is
+  reported as kept. Existing children are never touched.
+- **Modules.** Every require records its importer (an import made through
+  RuntimeLib is attributed to the script that called `TS.import`). After a test
+  module, it and every module first loaded while it ran leave the require cache,
+  except one that a module outside that set imports, and everything such a
+  module imports in turn: evicting those would give later code a second copy.
+
+What stays loaded for the whole run, and so is never reclaimed:
+
+- RuntimeLib, `@rbxts/lunit`, and every module loaded before the first test
+  module (Lunit's own imports, the Promise library RuntimeLib loads);
+- any module a module in that set (or kept for that reason) imports, even
+  lazily during a test;
+- whatever tests put in `_G` or `shared`, and connections to engine events
+  (`Heartbeat:Connect` and the like), which the job cannot see;
+- the snapshot itself: one sourceless ModuleScript per module and the source
+  text, taken once per job. Its size is fixed and does not grow with the run.
+
+Lunit keeps its test metadata on the class table itself, so a dropped test
+module takes its class and instances with it.
+
+**Reporting.** One `[lunit] LEAK <Class> > <test>: ...` line per test that left
+something, one `[lunit] LEAK <module> (module load, BeforeAll or AfterAll): ...`
+per module, and `[lunit] leaks: ...` with the totals at the end of the run.
+`failOnLeak` turns a passing test that leaked into a failure, with the leaks as
+its message (the per-test result object is changed before it is reported).
+Memory (`Stats:GetTotalMemoryUsageMb()` and `collectgarbage("count")`) is logged
+every `memoryLogEveryTests` tests, after a module boundary where the heap grew
+25 MB since the last line, and at the end of a run that reached that many tests.
+
+**Chunks.** `lunit.studio.chunkSize` / `--chunk-size` (studioRunner.ts
+`planLiveSyncJobs`) splits the run's test modules, in order and never splitting
+one, into jobs of about that many tests. Each job is built with
+`strictModules`, so it loads exactly its own modules (an unchunked selection
+still falls back to all modules when none matches). The jobs go one after
+another to the same window, with a 2 s pause between them. Each takes a fresh
+snapshot of the place's scripts, so it starts from a clean require cache, and
+Studio can collect the previous job's garbage. Outputs are concatenated, so
+the results parse as one report. A release mid-chunk keeps every earlier
+chunk's results.
+
 ## Routing and build stamps (0.11.0)
 
 Several Studio windows (and a Play session's server and client copies) can poll

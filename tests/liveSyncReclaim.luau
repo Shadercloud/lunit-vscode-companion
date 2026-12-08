@@ -1,0 +1,287 @@
+-- What a long live-sync run reclaims after each test and test module:
+-- threads a test left running, render steps it left bound, instances it left
+-- in the services, and the require cache of finished modules; each reported
+-- on a "[lunit] LEAK" line, plus memory lines.
+--   args[1]: job with every reclaim on, instances "destroy", memory every 2 tests
+--   args[2]: job with every reclaim on, instances "report", failOnLeak
+--   args[3]: job with reclaim off (the job as it was before reclaiming)
+local fs = require('@lune/fs')
+local luau = require('@lune/luau')
+local roblox = require('@lune/roblox')
+local task = require('@lune/task')
+local process = require('@lune/process')
+
+local game = roblox.Instance.new('Folder')
+game.Name = 'game'
+local function node(class, name, parent, source)
+	local inst = roblox.Instance.new(class)
+	inst.Name = name
+	inst.Parent = parent
+	if source then inst.Source = source end
+	return inst
+end
+local workspace = node('Folder', 'Workspace', game)
+local lighting = node('Folder', 'Lighting', game)
+node('Part', 'Baseplate', workspace)
+local rs = node('Folder', 'ReplicatedStorage', game)
+node('ModuleScript', 'RuntimeLib', rs, [[
+local TS = {}
+function TS.import(context, module, ...)
+	for i = 1, select('#', ...) do module = module:FindFirstChild((select(i, ...))) end
+	return require(module)
+end
+return TS
+]])
+local scope = node('Folder', '@rbxts', node('Folder', 'node_modules', rs))
+-- Like Lunit: each test method in name order, then afterEach, then the report.
+-- It loads a helper of its own first, so that helper is shared by every test.
+node('ModuleScript', 'lunit', scope, [[
+require(script.Parent.lunitShared)
+return { TestRunner = { fromClasses = function(self, classes)
+	return { run = function(self, options)
+		local cls = classes[1]
+		local names = {}
+		for key, method in cls["lunit:method:test"] do
+			if method.options.isTest then table.insert(names, method.name or key) end
+		end
+		table.sort(names)
+		local instance = setmetatable({}, { __index = cls })
+		for _, name in names do
+			options.reporter:onTestStart(name)
+			local ok, err = pcall(function() return cls[name](instance) end)
+			if cls.afterEach then cls.afterEach(instance) end
+			options.reporter:onTestEnd(name, { passed = ok, label = name, elapsedTimeMs = 0, errorMessage = (not ok) and tostring(err) or nil })
+		end
+		return { expect = function() return { numTestsFailed = 0 } end }
+	end }
+end } }
+]])
+node('ModuleScript', 'lunitShared', scope, 'HARNESS.sharedLoads += 1\nreturn {}')
+-- @rbxts/services, as published: caches each service on first lookup.
+node('ModuleScript', 'services', scope, [[
+return setmetatable({}, { __index = function(self, name)
+	local service = HARNESS_SERVICES[name]
+	self[name] = service
+	return service
+end })
+]])
+-- Module-level state shared by two test modules: with module reclaim it is
+-- loaded afresh for the second, so the first one's copy can be collected.
+node('ModuleScript', 'cacheHolder', rs, 'HARNESS.cacheLoads += 1\nreturn { items = {} }')
+node('ModuleScript', 'leaky.test', rs, [[
+local TS = require(script.Parent:FindFirstChild("RuntimeLib"))
+local scope = script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts")
+local Services = TS.import(script, scope, "services")
+local holder = TS.import(script, script.Parent, "cacheHolder")
+TS.import(script, scope, "lunitShared")
+table.insert(holder.items, "leaky")
+HARNESS.maxItems = math.max(HARNESS.maxItems, #holder.items)
+-- roblox-ts classes print as their name; the job names tests by it.
+local Leaky = setmetatable({}, { __tostring = function() return "Leaky" end })
+local function test(name) return { name = name, options = { isTest = true } } end
+Leaky["lunit:method:test"] = {
+	a_thread = test("a_thread"), b_render = test("b_render"), c_instance = test("c_instance"),
+	d_clean = test("d_clean"), e_script = test("e_script"),
+}
+-- A background loop nobody stops.
+function Leaky.a_thread()
+	task.spawn(function()
+		while true do
+			HARNESS.ticks += 1
+			task.wait(0.02)
+		end
+	end)
+end
+function Leaky.b_render()
+	Services.RunService:BindToRenderStep("LeakyStep", 1, function() end)
+end
+function Leaky.c_instance()
+	local part = Instance.new("Part")
+	part.Name = "Ball"
+	part.Parent = game:FindFirstChild("Workspace")
+end
+-- Cleans up after itself: nothing to report.
+function Leaky.d_clean()
+	assert(Services.RunService:IsStudio(), "other RunService members still work")
+	Services.RunService:BindToRenderStep("CleanStep", 1, function() end)
+	Services.RunService:UnbindFromRenderStep("CleanStep")
+	task.spawn(function() end)
+	local part = Instance.new("Part")
+	part.Parent = game:FindFirstChild("Workspace")
+	part:Destroy()
+end
+-- Something holding a script appears in ReplicatedStorage: it may be Rojo
+-- syncing the project, so it is reported but never destroyed.
+function Leaky.e_script()
+	local folder = Instance.new("Folder")
+	folder.Name = "Synced"
+	folder.Parent = game:FindFirstChild("ReplicatedStorage")
+	Instance.new("Script").Parent = folder
+end
+return Leaky
+]])
+node('ModuleScript', 'moduleLeak.test', rs, [[
+local folder = Instance.new("Folder")
+folder.Name = "FromLoad"
+folder.Parent = game:FindFirstChild("Lighting")
+local Loaded = setmetatable({}, { __tostring = function() return "Loaded" end })
+Loaded["lunit:method:test"] = { only = { name = "only", options = { isTest = true } } }
+function Loaded.only() end
+return Loaded
+]])
+node('ModuleScript', 'stateB.test', rs, [[
+local TS = require(script.Parent:FindFirstChild("RuntimeLib"))
+local holder = TS.import(script, script.Parent, "cacheHolder")
+TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts"), "lunitShared")
+table.insert(holder.items, "stateB")
+HARNESS.maxItems = math.max(HARNESS.maxItems, #holder.items)
+local StateB = setmetatable({}, { __tostring = function() return "StateB" end })
+StateB["lunit:method:test"] = { sees = { name = "sees", options = { isTest = true } } }
+function StateB.sees() end
+return StateB
+]])
+
+local HARNESS = { ticks = 0, cacheLoads = 0, sharedLoads = 0, maxItems = 0 }
+local bound = {}
+local RunService = {}
+function RunService:BindToRenderStep(name, _priority, fn) bound[name] = fn end
+function RunService:UnbindFromRenderStep(name) bound[name] = nil end
+function RunService:IsStudio() return true end
+
+local environment = {
+	game = game, Instance = roblox.Instance, task = task, print = function() end, warn = function() end,
+	HARNESS = HARNESS, HARNESS_SERVICES = { RunService = RunService },
+}
+environment.loadstring = function(source, name)
+	local ok, result = pcall(luau.load, source, { debugName = name, environment = environment, injectGlobals = true })
+	return ok and result or nil, not ok and result or nil
+end
+
+local B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+local function b64decode(data)
+	data = data:gsub('[^%w%+/=]', '')
+	local out, bits, count = {}, 0, 0
+	for i = 1, #data do
+		local c = data:sub(i, i)
+		if c == '=' then break end
+		bits = bits * 64 + (B64:find(c, 1, true) - 1)
+		count += 6
+		if count >= 8 then
+			count -= 8
+			table.insert(out, string.char(math.floor(bits / 2 ^ count) % 256))
+			bits %= 2 ^ count
+		end
+	end
+	return table.concat(out)
+end
+local function results(output)
+	local byLabel = {}
+	for line in output:gmatch('[^\n]+') do
+		local payload = line:match('^@@LUNIT_RESULT@@(.*)$')
+		if payload then
+			local fields = string.split(payload, '\t')
+			byLabel[b64decode(fields[2])] = { status = fields[3], message = fields[5] ~= '' and b64decode(fields[5]) or nil }
+		end
+	end
+	return byLabel
+end
+
+local function reset()
+	HARNESS.ticks, HARNESS.cacheLoads, HARNESS.sharedLoads, HARNESS.maxItems = 0, 0, 0, 0
+	table.clear(bound)
+	for _, container in { workspace, lighting, rs } do
+		for _, name in { 'Ball', 'FromLoad', 'Synced' } do
+			local leftover = container:FindFirstChild(name)
+			if leftover then leftover.Parent = nil end
+		end
+	end
+end
+
+local function run(path)
+	reset()
+	local owner = { protocol = 3 }
+	local fn = luau.load(fs.readFile(path), { environment = environment, injectGlobals = true })
+	local finished, succeeded, output = false, false, nil
+	task.spawn(function()
+		succeeded, output = pcall(fn, owner)
+		finished = true
+	end)
+	local begin = os.clock()
+	while not finished and os.clock() - begin < 10 do task.wait(0.01) end
+	assert(finished, 'the job hung')
+	assert(succeeded, output)
+	assert(not output:find('[lunit] ERROR:', 1, true), 'the run itself must not fail:\n' .. output)
+	return output, results(output)
+end
+
+local function has(output, text)
+	assert(output:find(text, 1, true), 'output lacks: ' .. text .. '\n---\n' .. output)
+end
+local function lacks(output, text)
+	assert(not output:find(text, 1, true), 'output must not contain: ' .. text .. '\n---\n' .. output)
+end
+
+-- 1. Everything reclaimed, instances destroyed.
+do
+	local output, byLabel = run(process.args[1])
+	for _, label in { 'a_thread', 'b_render', 'c_instance', 'd_clean', 'e_script', 'only', 'sees' } do
+		assert(byLabel[label] and byLabel[label].status == 'passed', label .. ' must pass: ' .. tostring(byLabel[label] and byLabel[label].message))
+	end
+	-- Threads: the loop is cancelled once the test ends, and named.
+	has(output, '[lunit] LEAK Leaky > a_thread: 1 thread(s) still alive, cancelled (at ReplicatedStorage.leaky.test:')
+	local ticks = HARNESS.ticks
+	task.wait(0.15)
+	assert(HARNESS.ticks == ticks, 'a cancelled thread must not run again')
+	-- Render steps: unbound and named; one the test unbound itself is not reported.
+	has(output, '[lunit] LEAK Leaky > b_render: 1 render step(s) still bound, unbound: "LeakyStep"')
+	assert(bound.LeakyStep == nil and bound.CleanStep == nil, 'leftover render steps must be unbound')
+	-- Instances: destroyed, except one holding a script (possibly Rojo's).
+	has(output, '[lunit] LEAK Leaky > c_instance: 1 instance(s) in Workspace: Part "Ball" (destroyed)')
+	assert(workspace:FindFirstChild('Ball') == nil and workspace:FindFirstChild('Baseplate') ~= nil, 'only the new part is destroyed')
+	has(output, '[lunit] LEAK Leaky > e_script: 1 instance(s) in ReplicatedStorage: Folder "Synced" (kept: holds scripts)')
+	assert(rs:FindFirstChild('Synced') ~= nil, 'a tree holding scripts is never destroyed')
+	lacks(output, 'LEAK Leaky > d_clean')
+	-- Made while the module loaded: reported against the module.
+	-- (Studio names it ReplicatedStorage.moduleLeak.test; this harness's game is a Folder.)
+	has(output, 'ReplicatedStorage.moduleLeak.test (module load, BeforeAll or AfterAll): 1 instance(s) in Lighting: Folder "FromLoad" (destroyed)')
+	assert(lighting:FindFirstChild('FromLoad') == nil)
+	has(output, '[lunit] leaks: 4 test(s) and 1 test module(s) left something behind: 1 thread(s), 1 render step(s), 3 instance(s).')
+	-- Modules: the helper only test modules loaded is fresh for the next one;
+	-- the one Lunit loaded first stays shared.
+	assert(HARNESS.cacheLoads == 2, 'a finished module\'s helpers must be reloaded, got ' .. HARNESS.cacheLoads)
+	assert(HARNESS.maxItems == 1, 'a module must not see the module state the previous one left')
+	assert(HARNESS.sharedLoads == 1, 'a module Lunit itself loaded stays shared, got ' .. HARNESS.sharedLoads)
+	-- Memory, every 2 tests.
+	has(output, '[lunit] memory after 2 test(s), in ')
+	has(output, ': total n/a, Lua heap ')
+	has(output, '[lunit] memory after 6 test(s)')
+	print('reclaim (destroy) checks passed')
+end
+
+-- 2. Instances only reported; a leaking test fails.
+do
+	local output, byLabel = run(process.args[2])
+	has(output, '[lunit] LEAK Leaky > c_instance: 1 instance(s) in Workspace: Part "Ball"')
+	lacks(output, '(destroyed)')
+	assert(workspace:FindFirstChild('Ball') ~= nil, 'report-only must leave the part')
+	local leaked = byLabel.a_thread
+	assert(leaked.status == 'failed' and leaked.message:find('left something behind (lunit.studio.reclaim.failOnLeak): 1 thread(s) still alive', 1, true), tostring(leaked.message))
+	assert(byLabel.d_clean.status == 'passed', 'a clean test still passes')
+	lacks(output, '[lunit] memory')
+	print('reclaim (report, failOnLeak) checks passed')
+end
+
+-- 3. Off: nothing reclaimed or reported, as before.
+do
+	local output, byLabel = run(process.args[3])
+	lacks(output, 'LEAK')
+	lacks(output, '[lunit] leaks:')
+	lacks(output, '[lunit] memory')
+	assert(byLabel.a_thread.status == 'passed')
+	assert(bound.LeakyStep ~= nil, 'with reclaim off, render steps are not touched')
+	assert(workspace:FindFirstChild('Ball') ~= nil, 'with reclaim off, instances are not touched')
+	assert(HARNESS.cacheLoads == 1 and HARNESS.maxItems == 2, 'with reclaim off, modules stay cached for the whole run')
+	print('reclaim off checks passed')
+end
+print('Live-sync reclaim checks passed')
+process.exit(0)

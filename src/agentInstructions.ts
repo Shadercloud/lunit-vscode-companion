@@ -135,6 +135,10 @@ ${cliCommand(cliLauncherPath, '--studio')}
   \`--studio-place <PlaceId|name>\` to pick one. "has not synced the latest
   build (Rojo disconnected?)" means that Studio's Rojo connection dropped:
   tell the user to reconnect Rojo there; nothing was run.
+- A \`[lunit] LEAK <Class> > <test>: ...\` line means that test left a thread,
+  a render step or an instance behind (the runner cleaned it up). Fix it at
+  the source: stop the thread, unbind the render step, destroy the instance
+  in teardown.
 - If a Studio run is refused because another live-sync run is executing, and
   no run of yours is in progress, \`... --cancel\` releases it at once. Never
   ask for a VS Code reload or a Studio restart for that.
