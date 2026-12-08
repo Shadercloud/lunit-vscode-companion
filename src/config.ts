@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { instancePolicy, threadPolicy } from './liveSyncScriptTemplate';
 
 /**
  * Deliberately free of any `vscode` import: this module (and everything the
@@ -98,6 +99,26 @@ export interface LunitConfig {
 		testTimeoutSeconds: number;
 		/** Live-sync: a test taking at least this long gets a warning line; 0 turns it off. */
 		slowTestWarningSeconds: number;
+		/**
+		 * Live-sync: the Studio window to run in, by PlaceId or place name, when
+		 * several are connected. Empty picks the window holding the tests.
+		 */
+		placeId: string;
+		/** Live-sync: what a long run reclaims after each test and test module (liveSyncScriptTemplate.ts). */
+		reclaim: {
+			/** Off: nothing is reclaimed or reported, as before. */
+			enabled: boolean;
+			/** With `enabled`: drop finished test modules from the require cache (fresh module state per test module). */
+			modules: boolean;
+			/** With `enabled`: cancel the leftover threads the test module's own code started ("on"), only report them, or ignore them. */
+			threads: 'on' | 'report' | 'off';
+			instances: 'destroy' | 'report' | 'off';
+			failOnLeak: boolean;
+		};
+		/** Live-sync: log memory every this many tests; 0 never. */
+		memoryLogEveryTests: number;
+		/** Live-sync: split a run into Studio jobs of about this many tests each; 0 runs one job. */
+		chunkSize: number;
 		liveSync: {
 			enabled: boolean;
 			port: number;
@@ -105,6 +126,8 @@ export interface LunitConfig {
 			/** Per test module: how long one module's load may take before it is abandoned and reported as errored. */
 			loadTimeoutSeconds: number;
 			syncDelaySeconds: number;
+			/** How long the chosen Studio waits for the build just compiled to sync in before refusing to run stale code. */
+			syncTimeoutSeconds: number;
 		};
 	};
 }
@@ -125,6 +148,11 @@ function normalizeTagList(value: unknown): string[] {
 		return [];
 	}
 	return value.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter((tag) => tag.length > 0);
+}
+
+/** A whole number of at least 0; anything else is 0 (off). */
+function nonNegativeInteger(value: unknown): number {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : 0;
 }
 
 /** A non-negative integer worker count, or 0 ("automatic") for anything else. */
@@ -204,12 +232,23 @@ export function buildConfig(root: string, storageDir: string, get: SettingReader
 			timeoutSeconds: get<number>('studio.timeoutSeconds', 180),
 			testTimeoutSeconds: get<number>('studio.testTimeoutSeconds', 120),
 			slowTestWarningSeconds: get<number>('studio.slowTestWarningSeconds', 5),
+			placeId: String(get<string | number>('studio.placeId', '') ?? '').trim(),
+			reclaim: {
+				enabled: get<boolean>('studio.reclaim.enabled', true) !== false,
+				modules: get<boolean>('studio.reclaim.modules', true) !== false,
+				threads: threadPolicy(get<unknown>('studio.reclaim.threads', 'on')),
+				instances: instancePolicy(get<unknown>('studio.reclaim.instances', 'report')),
+				failOnLeak: get<boolean>('studio.reclaim.failOnLeak', false) === true,
+			},
+			memoryLogEveryTests: nonNegativeInteger(get<unknown>('studio.memoryLogEveryTests', 500)),
+			chunkSize: nonNegativeInteger(get<unknown>('studio.chunkSize', 0)),
 			liveSync: {
 				enabled: get<boolean>('studio.liveSync.enabled', true),
 				port: get<number>('studio.liveSync.port', DEFAULT_LIVE_SYNC_PORT),
 				timeoutSeconds: get<number>('studio.liveSync.timeoutSeconds', 30),
 				loadTimeoutSeconds: get<number>('studio.liveSync.loadTimeoutSeconds', 10),
 				syncDelaySeconds: get<number>('studio.liveSync.syncDelaySeconds', 1),
+				syncTimeoutSeconds: get<number>('studio.liveSync.syncTimeoutSeconds', 15),
 			},
 		},
 	};

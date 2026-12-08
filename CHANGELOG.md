@@ -1,5 +1,103 @@
 # Changelog
 
+## 0.12.2
+
+### Fixed
+
+- **The live-sync leak check runs after `afterEach`.** Lunit 4.x reports a test's end (`onTestEnd`) before
+  `TestClassRunner.runOnce` runs `afterEach`, and the check ran there. Every test that cleaned up in
+  `@AfterEach` was reported as a LEAK, and its threads could be cancelled before its teardown ran. The job now
+  wraps `runOnce`, takes its instance snapshot before `beforeEach` and checks once `afterEach` has run. Without
+  `runOnce` (another Lunit layout), it checks at the next test's start or the end of the class. A test's live
+  result is sent after the check, so `failOnLeak` shows in it.
+- **React's scheduler is no longer reported.** Threads `@rbxts-js/scheduler` creates are expected to stay alive,
+  so they get no LEAK line.
+
+## 0.12.1
+
+### Fixed
+
+- **Live-sync thread reclaim no longer breaks React tests.** Reclaim cancelled every thread a test started,
+  including the scheduler `@rbxts/react-roblox` starts on the first mount. Every later mount in the run then
+  never rendered ("X never mounted"). Each thread is now attributed to the module whose code created it. At a
+  test's end, only threads the test module's own code created are cancelled. Others are reported as `left
+  running (started by <module>, not this test's code)` and keep running. They are cancelled when that module
+  leaves the require cache with the test module that loaded it, and never when it is shared.
+  `lunit.studio.reclaim.failOnLeak` no longer fails a test for a thread another module started.
+
+### Added
+
+- **`lunit.studio.reclaim.threads`** (`on`, the default; `report`; `off`). Stops thread cancelling, or thread
+  tracking, without turning off module, render-step and instance reclaim.
+
+## 0.12.0
+
+Long live-sync Studio runs reclaim what finished tests leave behind, and report it, instead of running Studio
+out of threads and memory partway through (about 17,500 tests in one session hit "Not enough resources to create
+a thread", then "not enough memory", which also dropped Rojo).
+
+### Added
+
+- **`lunit.studio.reclaim.enabled`** (default on). After each test and its `afterEach`, threads it started that
+  are still alive are cancelled, and render steps it bound through `@rbxts/services`' RunService are unbound.
+  New children it left in Workspace, StarterGui, ReplicatedStorage, ServerStorage, Lighting, SoundService or the
+  local PlayerGui are reported, or destroyed with **`lunit.studio.reclaim.instances`: `destroy`**. Anything
+  holding a script is never destroyed.
+- **`lunit.studio.reclaim.modules`** (default on). After each test module, it and the modules only it loaded
+  leave the run's require cache, so their module state (caches, fixtures, the class and its instances) can be
+  collected. The next test module loads them afresh, as a parallel Lune run does. RuntimeLib, `@rbxts/lunit`
+  and what they load stay shared (docs/live-sync.md lists what stays).
+- **`[lunit] LEAK` lines.** One per test or test module that left a thread, a render step or an instance
+  behind, naming it and what was left, and a total at the end of the run. **`lunit.studio.reclaim.failOnLeak`**
+  fails such a test.
+- **Memory lines.** **`lunit.studio.memoryLogEveryTests`** (default 500): Studio's total memory and the Lua heap
+  every N tests, after a test module where the heap grew 25 MB or more, and at the end of the run.
+- **Chunked runs.** **`lunit.studio.chunkSize`** or **`--chunk-size N`** splits a live-sync run into Studio jobs
+  of about N tests (whole test modules), run one after another in the same window with a pause for garbage
+  collection between them. Each takes a fresh snapshot of the place's scripts, and the results merge into one
+  report.
+
+### Fixed
+
+- The live-sync task shim no longer keeps every thread a run ever started (and everything those threads
+  reference) until the run ends. This applies with reclaim off too.
+
+## 0.11.0
+
+Runs go to the right Roblox Studio window, and never against stale code. **Reinstall the Studio plugin**
+(Lunit: Install Roblox Studio Live-Sync Plugin, then restart Studio or reload the plugin); an older plugin
+keeps working as before, without any of the below.
+
+### Fixed
+
+- **With several Studio windows connected, a job no longer goes to whichever polls first.** With a Lobby and
+  a Game place from the same Rojo repo both connected, a `--studio` run could land in the Lobby, load a few
+  placeholder modules and report every test as "No matching result found". Each plugin now registers its
+  place (name, PlaceId, GameId, Edit or Play DataModel), the test modules and test roots it holds, and its
+  synced build stamp. The bridge assigns each job to one window, and only that window can take it.
+- **The window is chosen, or the run fails clearly.** `--studio-place <PlaceId|name>` (or the new
+  **`lunit.studio.placeId`** setting) names it; otherwise the one Edit-mode window holding the run's test
+  modules is used. When none qualifies, or several do, the run fails at once, before compiling, listing
+  each window's name, PlaceId, test-module count and Rojo state, and how to pick one. One window alone is
+  used as before, unless it holds no test modules at all.
+- **Stale code is refused.** After compiling, a build stamp (`lunit-build-stamp.txt`) is written beside the
+  compiled tests. The chosen window waits up to **`lunit.studio.liveSync.syncTimeoutSeconds`** (new,
+  default 15) for Rojo to sync it in, and runs nothing until then. If it never arrives (Rojo disconnected,
+  "not enough memory"), the run fails with `Studio "<name>" has not synced the latest build (Rojo
+  disconnected?)`, exit code 2. This replaces the fixed `syncDelaySeconds` wait for current plugins.
+- **A window that disconnects mid-job releases the run at once.** The plugin says goodbye as it unloads
+  (Studio closing, plugin reloading), and a job assigned to a window that stops polling before taking it is
+  released after 5 s, naming the window. A second Studio window polling while the first is busy in a long
+  test no longer releases that test's run; only a restart of the same place does.
+- Through the VS Code window, a run that could not be performed at all now exits with code 2, as it already
+  did standalone.
+
+### Added
+
+- **`lunit-cli --list-studios`** lists the connected Studio windows and the one a run would use. With more
+  than one window connected (or a place named), every Studio run also prints the windows and where the job
+  went. With one window and no place named, the output is unchanged.
+
 ## 0.10.1
 
 ### Fixed

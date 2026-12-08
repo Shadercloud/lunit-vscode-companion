@@ -129,6 +129,18 @@ ${cliCommand(cliLauncherPath, '--studio')}
 - Studio runs can take a while (up to a few minutes if a new Studio process
   has to be launched); wait for the command to finish rather than assuming
   it hung. Use \`--help\` for every option.
+- With several Studio windows connected (e.g. a Lobby and a Game place), a
+  \`--studio\` run goes to the one holding the tests, and fails, listing the
+  windows, when that is not clear. \`... --list-studios\` shows them; add
+  \`--studio-place <PlaceId|name>\` to pick one. "has not synced the latest
+  build (Rojo disconnected?)" means that Studio's Rojo connection dropped:
+  tell the user to reconnect Rojo there; nothing was run.
+- A \`[lunit] LEAK <Class> > <test>: ...\` line means that test left a thread,
+  a render step or an instance behind (the runner cleaned it up). Fix it at
+  the source: stop the thread, unbind the render step, destroy the instance
+  in teardown. "left running (started by <module>, not this test's code)"
+  is a thread a library started (React's scheduler, for one): it is expected
+  and needs no fix in the test.
 - If a Studio run is refused because another live-sync run is executing, and
   no run of yours is in progress, \`... --cancel\` releases it at once. Never
   ask for a VS Code reload or a Studio restart for that.

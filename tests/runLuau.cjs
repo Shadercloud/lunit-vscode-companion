@@ -33,7 +33,21 @@ async function main() {
 		const tasks = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/liveSyncTasks.luau', tasksJob], { stdio: 'inherit', timeout: 60000 });
 		if (tasks.error) throw tasks.error;
 		if (tasks.status !== 0) return tasks.status ?? 1;
-		for (const scenario of ['', 'cancel-startup', 'slow-unused-ports', 'remembered-workspace', 'remembered-unavailable', 'panel-layout-owned', 'quiet-startup', 'abandon-hung-job', 'busy-job']) {
+		const all = { modules: true, threads: 'on', renderSteps: true, failOnLeak: false };
+		const reclaimJobs = [
+			{ reclaim: { ...all, instances: 'destroy' }, memoryLogEveryTests: 2 },
+			{ reclaim: { ...all, instances: 'report', failOnLeak: true } },
+			{},
+			{ reclaim: { ...all, threads: 'report', instances: 'destroy' } },
+		].map((options, index) => {
+			const file = path.join(dir, `job-reclaim-${index}.luau`);
+			fs.writeFileSync(file, buildLiveSyncJobScript(options));
+			return file;
+		});
+		const reclaim = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/liveSyncReclaim.luau', ...reclaimJobs], { stdio: 'inherit', timeout: 60000 });
+		if (reclaim.error) throw reclaim.error;
+		if (reclaim.status !== 0) return reclaim.status ?? 1;
+		for (const scenario of ['', 'cancel-startup', 'slow-unused-ports', 'remembered-workspace', 'remembered-unavailable', 'panel-layout-owned', 'quiet-startup', 'abandon-hung-job', 'busy-job', 'stale-stamp', 'fresh-stamp']) {
 			const selection = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/pluginSelection.luau', plugin, scenario], { stdio: 'inherit' });
 			if (selection.error) throw selection.error;
 			if (selection.status !== 0) return selection.status ?? 1;

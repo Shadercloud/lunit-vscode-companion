@@ -533,6 +533,8 @@ async function runFromCli(
 			onOutput,
 			explicitTests: false,
 			workers: request.workers,
+			studioPlace: request.studioPlace,
+			chunkSize: request.chunkSize,
 		});
 	} finally {
 		cliRunInProgress = false;
@@ -803,6 +805,10 @@ interface ExecuteRunOptions {
 	explicitTests?: boolean;
 	/** Lune only: overrides `lunit.lune.parallel.workers` for this run (the command line's `--workers`). */
 	workers?: number;
+	/** Studio only: the command line's `--studio-place`, the Studio window to run in. */
+	studioPlace?: string;
+	/** Studio only: the command line's `--chunk-size`. */
+	chunkSize?: number;
 }
 
 async function executeRun(
@@ -1013,7 +1019,25 @@ async function executeRun(
 
 	let outcome: RunOutcome;
 	try {
-		outcome = await runViaStudio(config, token, chunkSink, liveSyncBridge, selection, slowFilter, selection ? identities.map((identity) => identity.file) : undefined, liveHooks);
+		// Every test in the workspace, so the run can tell which connected
+		// Studio window holds this project's tests (studioRouting.ts).
+		const allFiles = new Set<string>();
+		controller.items.forEach((root) => {
+			const all: vscode.TestItem[] = [];
+			collectLeaves(root, all);
+			for (const leaf of all) {
+				const identity = identityOf(leaf);
+				if (identity) {
+					allFiles.add(identity.file);
+				}
+			}
+		});
+		outcome = await runViaStudio(config, token, chunkSink, liveSyncBridge, selection, slowFilter, selection ? identities.map((identity) => identity.file) : undefined, liveHooks, {
+			place: options.studioPlace,
+			runFiles: identities.map((identity) => identity.file),
+			allFiles: [...allFiles],
+			chunkSize: options.chunkSize,
+		});
 	} catch (err) {
 		const message = failRun(err);
 		const results = settle([], () => ({ status: 'errored', message }));
@@ -1032,7 +1056,9 @@ async function executeRun(
 	const records = parseResultLines(outcome.output);
 	const results = settle(records, (identity) => resolveVerdict(identity, records, outcome));
 	endRun();
-	return withSlowCount(buildSummary(via, [...results, ...leftOutResults], false));
+	// A run that could not be performed at all (no window to run in, a stale
+	// build) says why, as the standalone command line does.
+	return withSlowCount(buildSummary(via, [...results, ...leftOutResults], false, records.length === 0 ? outcome.error : undefined));
 }
 
 function testKey(test: TestRef): string {

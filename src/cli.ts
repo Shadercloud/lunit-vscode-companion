@@ -3,8 +3,9 @@
  * terminal) use to run this project's Lunit tests, since nothing outside VS
  * Code can press the Test Explorer's own Run button.
  *
- *   node <launcher> [--studio | --lune [--full] [--workers N]] [--json] [--port N]
+ *   node <launcher> [--studio [--studio-place P] | --lune [--full] [--workers N]] [--json] [--port N]
  *                   [--workspace DIR] [--standalone] [filter ...]
+ *   node <launcher> --list-studios [--json] [--port N]
  *
  * Two ways it can execute, tried in order:
  *
@@ -60,6 +61,7 @@ import {
 	Verdict,
 } from './runReport';
 import { isRobloxStudioRunning } from './studioProcess';
+import { chooseStudio, describeStudios, modulesForFiles, readLatestBuildStamp, StudioInfo, workspaceKeyFor } from './studioRouting';
 import { runViaStudio, StudioLiveHooks } from './studioRunner';
 
 interface CliArgs {
@@ -74,6 +76,12 @@ interface CliArgs {
 	standalone: boolean;
 	/** --cancel / --reset: cancel and release this workspace's live-sync run in its VS Code window, then exit. */
 	cancel: boolean;
+	/** --studio-place: the PlaceId or place name of the Studio window to run in. */
+	studioPlace?: string;
+	/** --list-studios: show the connected Studio windows and where a run would go, then exit. */
+	listStudios: boolean;
+	/** --chunk-size: split a live-sync Studio run into jobs of about this many tests (0: one job). */
+	chunkSize?: number;
 	help: boolean;
 	filters: string[];
 }
@@ -85,6 +93,16 @@ VS Code extension's Test Explorer does, and prints the same per-test results.
 
 Options:
   --studio          Run in Roblox Studio (default) -- same as "Run in Roblox Studio".
+  --studio-place <placeId|name>
+                    With several Studio windows connected (say a Lobby and a Game place), run
+                    in the one with this PlaceId or place name. Overrides lunit.studio.placeId.
+                    Without it, the run goes to the one window holding the tests, and fails,
+                    listing the windows, when that is not clear.
+  --chunk-size <n>  Studio only: split a live-sync run into Studio jobs of about n tests each (whole
+                    test modules), one after another, merged into one report. 0 runs one job.
+                    Overrides lunit.studio.chunkSize. For very long runs that exhaust Studio.
+  --list-studios    List the Studio windows connected to this workspace's VS Code window (place,
+                    PlaceId, test modules, Rojo state) and the one a run would use; runs nothing.
   --lune            Run headlessly with Lune -- same as "Run with Lune". Leaves out tests
                     tagged with one of lunit.lune.slowTags.
   --full            Run with Lune including slow-tagged tests -- same as "Run with Lune (Full)".
@@ -114,7 +132,7 @@ Exit code: 0 all passed/skipped, 1 any failed/errored, 2 could not run, 130 canc
 With --cancel: 0 when a window was reached, 2 when none was found.`;
 
 function parseArgs(argv: string[]): CliArgs {
-	const args: CliArgs = { via: 'studio', full: false, json: false, standalone: false, cancel: false, help: false, filters: [] };
+	const args: CliArgs = { via: 'studio', full: false, json: false, standalone: false, cancel: false, listStudios: false, help: false, filters: [] };
 	let studioRequested = false;
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -159,6 +177,25 @@ function parseArgs(argv: string[]): CliArgs {
 			case '--reset':
 				args.cancel = true;
 				break;
+			case '--studio-place': {
+				const value = takeValue().trim();
+				if (value === '') {
+					throw new Error('--studio-place needs a PlaceId or a place name');
+				}
+				args.studioPlace = value;
+				break;
+			}
+			case '--chunk-size': {
+				const value = takeValue();
+				if (!/^\d+$/.test(value)) {
+					throw new Error('--chunk-size must be a whole number of tests (0 runs one job)');
+				}
+				args.chunkSize = Number(value);
+				break;
+			}
+			case '--list-studios':
+				args.listStudios = true;
+				break;
 			case '--port': {
 				const port = Number(takeValue());
 				if (!Number.isInteger(port) || port <= 0) {
@@ -189,6 +226,12 @@ function parseArgs(argv: string[]): CliArgs {
 	}
 	if (args.workers !== undefined && args.via !== 'lune') {
 		throw new Error('--workers applies to the Lune profile; add --lune (or --full)');
+	}
+	if (args.chunkSize !== undefined && args.via !== 'studio') {
+		throw new Error('--chunk-size splits a Roblox Studio run; it cannot be combined with --lune or --full');
+	}
+	if (args.studioPlace !== undefined && args.via !== 'studio') {
+		throw new Error('--studio-place picks a Roblox Studio window; it cannot be combined with --lune or --full');
 	}
 	return args;
 }
@@ -472,6 +515,96 @@ async function cancelThroughExtension(args: CliArgs, port: number, cwd: string, 
 	return reached > 0 ? 0 : 2;
 }
 
+/** GET /studios from one bridge: the Studio windows connected to it, or undefined when it cannot say (not reached, or older than 0.11.0). */
+function fetchStudios(port: number, instanceId: string | undefined): Promise<StudioInfo[] | undefined> {
+	return new Promise((resolve) => {
+		const query = instanceId ? `?instanceId=${encodeURIComponent(instanceId)}` : '';
+		const req = http.get({ host: '127.0.0.1', port, path: '/studios' + query }, (res) => {
+			let body = '';
+			res.setEncoding('utf8');
+			res.on('data', (chunk: string) => { body += chunk; });
+			res.on('end', () => {
+				try {
+					const parsed = JSON.parse(body) as { studios?: StudioInfo[] };
+					resolve(res.statusCode === 200 && Array.isArray(parsed.studios) ? parsed.studios : undefined);
+				} catch {
+					resolve(undefined);
+				}
+			});
+			res.on('error', () => resolve(undefined));
+		});
+		req.setTimeout(3000, () => req.destroy());
+		req.on('error', () => resolve(undefined));
+	});
+}
+
+/**
+ * lunit-cli --list-studios: the Studio windows connected to this workspace's
+ * VS Code window (or, with none open, to a bridge of this process's own for a
+ * few seconds), and which one a run of every test would go to.
+ */
+async function listStudios(args: CliArgs, config: LunitConfig, port: number, cwd: string, live: (text: string) => void): Promise<number> {
+	let studios: StudioInfo[] | undefined;
+	let where: string;
+	const discovered = args.standalone ? [] : await discoverBridges(port, args.port === undefined ? undefined : 1);
+	const matches = args.port !== undefined
+		? discovered.map((bridge) => ({ port: bridge.port, instanceId: bridge.instanceId as string | undefined }))
+		: matchingBridges(discovered, args.workspace ?? cwd);
+	if (matches.length > 1) {
+		live(`[lunit] Multiple VS Code windows contain this workspace. Use --port with one of: ${matches.map((b) => b.port).join(', ')}.\n`);
+		return 2;
+	}
+	if (matches.length === 1) {
+		studios = await fetchStudios(matches[0].port, matches[0].instanceId);
+		where = `the VS Code window on port ${matches[0].port}`;
+		if (!studios) {
+			live(`[lunit] the VS Code window on port ${matches[0].port} cannot list Studio windows (its Lunit extension is older than 0.11.0).\n`);
+			return 2;
+		}
+	} else {
+		// No VS Code window for this workspace: listen ourselves for a moment,
+		// as a standalone run does, and see which plugins connect.
+		const bridge = new LiveSyncBridge(port);
+		bridge.start();
+		const deadline = Date.now() + 3500;
+		while (Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+		}
+		studios = bridge.listStudios();
+		bridge.stop();
+		where = `this command line's own bridge on port ${port} (no VS Code window with this workspace was found)`;
+	}
+	const workspaceKey = workspaceKeyFor(config.workspaceRoot);
+	const latestStamp = readLatestBuildStamp(config);
+	const files = discoverTests(config, () => undefined).filter((leaf) => runsUnder(leaf.tags, 'studio')).map((leaf) => leaf.file);
+	const choice = chooseStudio({
+		studios,
+		place: args.studioPlace ?? (config.studio.placeId !== '' ? config.studio.placeId : undefined),
+		placeSource: args.studioPlace !== undefined ? '--studio-place' : 'lunit.studio.placeId',
+		modules: modulesForFiles(files),
+		allModules: modulesForFiles(files),
+		workspaceKey,
+		latestStamp,
+	});
+	if (args.json) {
+		process.stdout.write(JSON.stringify({ studios, choice: choice.kind === 'chosen' ? { session: choice.studio.session, reason: choice.reason } : choice }, null, 2) + '\n');
+		return 0;
+	}
+	if (studios.length === 0) {
+		live(`[lunit] no Roblox Studio window is connected to ${where}. In Studio, click Lunit and connect to this workspace.\n`);
+		return 0;
+	}
+	live(`[lunit] ${studios.length} Roblox Studio window(s) connected to ${where}:\n${describeStudios(studios, workspaceKey, latestStamp)}\n`);
+	if (choice.kind === 'chosen') {
+		live(`[lunit] a run of every Studio test would go to "${choice.studio.identity?.placeName}" (PlaceId ${choice.studio.identity?.placeId}): ${choice.reason}.\n`);
+	} else if (choice.kind === 'legacy') {
+		live('[lunit] the connected plugin is older than 0.11.0: a run goes to whichever window polls first. Reinstall the plugin to choose.\n');
+	} else {
+		live(`[lunit] a run would fail: ${choice.message.split('\n')[0]}\n`);
+	}
+	return 0;
+}
+
 type ExtensionRunResult =
 	| { kind: 'not-listening' }
 	| { kind: 'refused'; message: string }
@@ -604,6 +737,11 @@ async function runStandalone(
 		while (bridge && !bridge.isPluginConnected && Date.now() < deadline && !cancel.token.isCancellationRequested) {
 			await new Promise((resolve) => setTimeout(resolve, 250));
 		}
+		// Once one window is here, give the others one poll interval to
+		// register too, so the run is routed among all of them, not the first.
+		if (bridge?.isPluginConnected && !cancel.token.isCancellationRequested) {
+			await new Promise((resolve) => setTimeout(resolve, 1600));
+		}
 	}
 
 	const displayFilter = createResultLineFilter(onOutput);
@@ -643,6 +781,12 @@ async function runStandalone(
 						slowFilter,
 						args.filters.length > 0 ? leaves.map((leaf) => leaf.file) : undefined,
 						liveHooks,
+						{
+							place: args.studioPlace,
+							runFiles: leaves.map((leaf) => leaf.file),
+							allFiles: all.filter((leaf) => runsUnder(leaf.tags, 'studio')).map((leaf) => leaf.file),
+							chunkSize: args.chunkSize,
+						},
 					);
 	} catch (err) {
 		displayFilter.flush();
@@ -729,6 +873,9 @@ async function main(): Promise<number> {
 	if (args.cancel) {
 		return cancelThroughExtension(args, port, cwd, live);
 	}
+	if (args.listStudios) {
+		return listStudios(args, config, port, cwd, live);
+	}
 
 	const cancel = new CancelSource();
 	const onSigint = () => {
@@ -754,7 +901,7 @@ async function main(): Promise<number> {
 		const result: ExtensionRunResult = target || args.port !== undefined || discovered.length === 0
 			? await runThroughExtension(
 					target?.port ?? port,
-					{ cwd: args.workspace ?? cwd, via: args.via, filters: args.filters, full: args.full, workers: args.workers },
+					{ cwd: args.workspace ?? cwd, via: args.via, filters: args.filters, full: args.full, workers: args.workers, studioPlace: args.studioPlace, chunkSize: args.chunkSize },
 					live,
 					cancel,
 					target?.instanceId,

@@ -2,6 +2,7 @@ import * as http from 'http';
 import { randomUUID } from 'crypto';
 import { CancelSignal, CancelSource } from './cancelSignal';
 import { RunSummary, RunVia, SUMMARY_MARKER } from './runReport';
+import type { StudioIdentity, StudioInfo } from './studioRouting';
 
 /** Body of a `POST /run` request from the CLI (cli.ts) -- see `LiveSyncBridge.runHandler`. */
 export interface CliRunRequest {
@@ -14,6 +15,10 @@ export interface CliRunRequest {
 	full?: boolean;
 	/** With `via: 'lune'`, overrides `lunit.lune.parallel.workers` for this run. */
 	workers?: number;
+	/** With `via: 'studio'`, `--studio-place`: the PlaceId or place name of the Studio window to run in. */
+	studioPlace?: string;
+	/** With `via: 'studio'`, `--chunk-size`: split a live-sync run into Studio jobs of about this many tests. */
+	chunkSize?: number;
 }
 
 /**
@@ -48,6 +53,48 @@ export interface CancelReport {
  */
 const SESSION_SWITCH_SILENCE_MS = 2500;
 
+/** At most this many test module names are kept per registered window. */
+const MAX_REGISTERED_MODULES = 5000;
+
+/** A registered window's identity, as far as the body could be read. */
+function sanitizeIdentity(body: string): StudioIdentity | undefined {
+	let parsed: Record<string, unknown>;
+	try {
+		parsed = JSON.parse(body) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== 'object') {
+		return undefined;
+	}
+	const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+	const strings = (value: unknown, limit: number) =>
+		Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(0, limit) : [];
+	const testModules = strings(parsed.testModules, MAX_REGISTERED_MODULES);
+	return {
+		placeId: number(parsed.placeId),
+		placeName: typeof parsed.placeName === 'string' && parsed.placeName !== '' ? parsed.placeName : '(unnamed place)',
+		gameId: number(parsed.gameId),
+		dataModel: typeof parsed.dataModel === 'string' ? parsed.dataModel : 'unknown',
+		testModules,
+		testModuleCount: Math.max(number(parsed.testModuleCount), testModules.length),
+		testRoots: strings(parsed.testRoots, 50),
+		hasLunit: parsed.hasLunit === true,
+		stamps: strings(parsed.stamps, 8).map((stamp) => stamp.slice(0, 1024)),
+	};
+}
+
+/** Whether two registered identities look like the same Studio window (a restart of it, say). */
+function sameWindow(a: StudioIdentity | undefined, b: StudioIdentity | undefined): boolean {
+	return !a || !b || (a.placeId === b.placeId && a.placeName === b.placeName && a.dataModel === b.dataModel);
+}
+
+interface StudioEntry {
+	session: string;
+	identity?: StudioIdentity;
+	lastSeen: number;
+}
+
 /** `runJob` options. */
 export interface RunJobOptions {
 	/**
@@ -58,6 +105,18 @@ export interface RunJobOptions {
 	testTimeoutMs?: number;
 	/** Each batch of output lines the plugin streams while the job runs (live results). */
 	onLines?: (lines: string[]) => void;
+	/**
+	 * The plugin session (Studio window) the job is for: only that window may
+	 * claim it. Undefined lets whichever plugin polls first take it, as plugins
+	 * older than 0.11.0 (which do not register) need.
+	 */
+	target?: string;
+	/**
+	 * The build stamp the window must have synced before it runs anything; it
+	 * waits up to `stampTimeoutSeconds` for it, then reports the build as stale.
+	 */
+	stamp?: string;
+	stampTimeoutSeconds?: number;
 }
 
 /**
@@ -118,6 +177,12 @@ export class LiveSyncBridge {
 		delivered: boolean;
 		/** The plugin session (one per loaded plugin) the job was delivered to. */
 		session?: string;
+		/** The only plugin session allowed to claim the job; undefined lets any take it. */
+		target?: string;
+		stamp?: string;
+		stampTimeoutSeconds?: number;
+		/** When the job was queued (for a target that never polls). */
+		queuedAt: number;
 		lastHeartbeat: number;
 		progress: JobProgress;
 		/** Output lines the plugin streamed with its heartbeats. */
@@ -129,6 +194,14 @@ export class LiveSyncBridge {
 		release: (message: string, unfinishedReason?: string) => void;
 	} | undefined;
 	private readonly cliRuns = new Set<CancelSource>();
+	/** Studio windows (plugin sessions) that polled, by session id. */
+	private readonly studios = new Map<string, StudioEntry>();
+	/**
+	 * A window that has not polled or sent a heartbeat for this long is no
+	 * longer listed as connected. Plugins poll every 1.5 s. A job assigned to
+	 * a window that goes this quiet before taking it is released.
+	 */
+	studioStaleMs = 5000;
 	/**
 	 * A delivered job whose plugin has sent no heartbeat for this long is
 	 * released: Studio was closed, crashed or restarted -- unless the job is
@@ -191,6 +264,7 @@ export class LiveSyncBridge {
 		this.server = undefined;
 		this.listenError = undefined;
 		this.lastPluginSeenAt = 0;
+		this.studios.clear();
 	}
 
 	get connectionError(): string | undefined {
@@ -261,6 +335,10 @@ export class LiveSyncBridge {
 				code,
 				delivered: false,
 				lastHeartbeat: Date.now(),
+				queuedAt: Date.now(),
+				target: options.target,
+				stamp: options.stamp,
+				stampTimeoutSeconds: options.stampTimeoutSeconds,
 				progress: {},
 				partialLines: [],
 				testTimeoutMs: options.testTimeoutMs ?? 120000,
@@ -279,6 +357,45 @@ export class LiveSyncBridge {
 	/** True while a job is queued or delivered and its caller is still waiting for it. */
 	get hasActiveJob(): boolean {
 		return this.currentJob !== undefined;
+	}
+
+	/**
+	 * The Studio windows connected right now: every plugin session that polled
+	 * within `studioStaleMs`, and the one holding the job in flight (a test that
+	 * blocks Studio keeps it quiet). Oldest connection first.
+	 */
+	listStudios(): StudioInfo[] {
+		const now = Date.now();
+		const job = this.currentJob;
+		const holder = job?.delivered ? job.session : undefined;
+		const listed: StudioInfo[] = [];
+		for (const [session, entry] of this.studios) {
+			const age = now - entry.lastSeen;
+			if (age > 60000 && session !== holder) {
+				this.studios.delete(session);
+				continue;
+			}
+			if (age <= this.studioStaleMs || session === holder) {
+				listed.push({ session, identity: entry.identity, lastSeenMs: age, busy: session === holder });
+			}
+		}
+		return listed;
+	}
+
+	private studioLabel(session: string | undefined): string {
+		const name = session ? this.studios.get(session)?.identity?.placeName : undefined;
+		return name ? `Roblox Studio "${name}"` : 'Roblox Studio';
+	}
+
+	private touchStudio(session: string | undefined): StudioEntry | undefined {
+		if (!session) { return undefined; }
+		let entry = this.studios.get(session);
+		if (!entry) {
+			entry = { session, lastSeen: Date.now() };
+			this.studios.set(session, entry);
+		}
+		entry.lastSeen = Date.now();
+		return entry;
 	}
 
 	/**
@@ -303,7 +420,21 @@ export class LiveSyncBridge {
 	 */
 	private checkHeartbeat(id: string): void {
 		const job = this.currentJob;
-		if (job?.id !== id || !job.delivered || !job.session) { return; }
+		if (job?.id !== id) { return; }
+		if (!job.delivered && job.target) {
+			// The window the job was assigned to went away before taking it.
+			const entry = this.studios.get(job.target);
+			const quiet = Date.now() - Math.max(entry?.lastSeen ?? 0, job.queuedAt);
+			if (quiet > this.studioStaleMs) {
+				const label = this.studioLabel(job.target);
+				job.release(
+					`${label} disconnected before it took the job (no poll for ${Math.round(quiet / 1000)}s): it was closed, its Lunit plugin stopped, or it reloaded. Nothing was run there. Run again to pick a window from those still connected.`,
+					`run released: ${label} disconnected before running this test`,
+				);
+			}
+			return;
+		}
+		if (!job.delivered || !job.session) { return; }
 		const now = Date.now();
 		const silence = now - job.lastHeartbeat;
 		if (silence <= this.heartbeatTimeoutMs) { return; }
@@ -403,14 +534,65 @@ export class LiveSyncBridge {
 			return;
 		}
 		const session = url.searchParams.get('session') ?? undefined;
+		if (req.method === 'GET' && url.pathname === '/studios') {
+			res.setHeader('Content-Type', 'application/json');
+			res.end(JSON.stringify({ studios: this.listStudios() }));
+			return;
+		}
+		// A current plugin says what its window holds (see studioRouting.ts)
+		// before it polls, and again whenever that changes.
+		if (req.method === 'POST' && url.pathname === '/register') {
+			let body = '';
+			req.on('data', (chunk: Buffer) => {
+				body += chunk.toString('utf8');
+				if (body.length > 1_000_000) { req.destroy(); }
+			});
+			req.on('end', () => {
+				const identity = sanitizeIdentity(body);
+				const entry = this.touchStudio(session);
+				res.setHeader('Content-Type', 'application/json');
+				if (!entry || !identity) {
+					res.statusCode = 400;
+					res.end(JSON.stringify({ ok: false }));
+					return;
+				}
+				entry.identity = identity;
+				this.lastPluginSeenAt = Date.now();
+				res.end(JSON.stringify({ ok: true }));
+			});
+			return;
+		}
+		// Sent (best effort) as the plugin unloads: Studio closing, or the
+		// plugin reloading. A job that window held or was assigned is released now.
+		if (req.method === 'POST' && url.pathname === '/unregister') {
+			req.resume();
+			req.on('end', () => {
+				const job = this.currentJob;
+				const label = this.studioLabel(session);
+				if (session && job && (job.delivered ? job.session === session : job.target === session)) {
+					job.release(
+						`${label} disconnected while ${job.delivered ? 'running' : 'waiting to run'} the job (its Lunit plugin unloaded: Studio closed, or the plugin reloaded). The run was released.`,
+						`run released: ${label} disconnected before this test reported a result`,
+					);
+				}
+				if (session) { this.studios.delete(session); }
+				res.setHeader('Content-Type', 'application/json');
+				res.end('{}');
+			});
+			return;
+		}
 		if (req.method === 'GET' && url.pathname === '/poll') {
 			this.lastPluginSeenAt = Date.now();
+			const entry = this.touchStudio(session);
 			res.setHeader('Content-Type', 'application/json');
 			const held = this.currentJob;
 			// A new plugin session polling while the session holding the job has
 			// gone quiet: Studio restarted or the plugin reloaded mid-job. The old
 			// job can never report back, so release it now instead of at timeout.
+			// Another, different window polling (a second Studio connected) is no
+			// sign the holder is gone: it may be busy in a long test.
 			if (held?.delivered && held.session && session && session !== held.session
+				&& sameWindow(this.studios.get(held.session)?.identity, entry?.identity)
 				&& Date.now() - held.lastHeartbeat > SESSION_SWITCH_SILENCE_MS) {
 				held.release(
 					'Roblox Studio reconnected with a new plugin session (Studio restarted or the Lunit plugin reloaded) before the delivered job reported back. The run was released.',
@@ -418,14 +600,21 @@ export class LiveSyncBridge {
 				);
 			}
 			const job = this.currentJob;
-			if (job && !job.delivered) {
+			// An assigned job goes to its window only; any other window polling
+			// is told there is nothing for it.
+			const register = entry !== undefined && entry.identity === undefined ? { register: true } : {};
+			if (job && !job.delivered && (job.target === undefined || job.target === session)) {
 				job.delivered = true;
 				job.session = session;
 				job.lastHeartbeat = Date.now();
-				res.end(JSON.stringify({ jobId: job.id, code: job.code }));
+				res.end(JSON.stringify({
+					jobId: job.id,
+					code: job.code,
+					...(job.stamp !== undefined ? { stamp: job.stamp, stampTimeoutSeconds: job.stampTimeoutSeconds ?? 15 } : {}),
+				}));
 				job.code = '';
 			} else {
-				res.end(JSON.stringify({ jobId: null }));
+				res.end(JSON.stringify({ jobId: null, ...register }));
 			}
 			return;
 		}
@@ -440,6 +629,10 @@ export class LiveSyncBridge {
 			req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8'); });
 			req.on('end', () => {
 				this.lastPluginSeenAt = Date.now();
+				// Refreshes a known window; a heartbeat never adds one (an
+				// unregistered window's last heartbeat must not bring it back).
+				const known = session ? this.studios.get(session) : undefined;
+				if (known) { known.lastSeen = Date.now(); }
 				const job = this.currentJob;
 				const active = job !== undefined && job.delivered && job.id === url.searchParams.get('jobId');
 				if (job && active) {
@@ -525,6 +718,8 @@ export class LiveSyncBridge {
 					filters: Array.isArray(parsed.filters) ? parsed.filters.map(String) : [],
 					full: parsed.full === true,
 					workers: typeof parsed.workers === 'number' && Number.isInteger(parsed.workers) && parsed.workers > 0 ? parsed.workers : undefined,
+					studioPlace: typeof parsed.studioPlace === 'string' && parsed.studioPlace.trim() !== '' ? parsed.studioPlace.trim() : undefined,
+					chunkSize: typeof parsed.chunkSize === 'number' && Number.isInteger(parsed.chunkSize) && parsed.chunkSize >= 0 ? parsed.chunkSize : undefined,
 				};
 			} catch {
 				res.statusCode = 400;
