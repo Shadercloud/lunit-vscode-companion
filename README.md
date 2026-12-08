@@ -311,7 +311,9 @@ up as it goes:
   cancelled only when the test module's own code created it. A thread a library created on the test's behalf,
   such as the scheduler `@rbxts/react-roblox` starts on the first mount, keeps running, so later tests still
   render. It is cancelled when its module leaves the require cache with the test module that loaded it, and
-  never when the module is shared. `report` cancels nothing; `off` stops tracking threads. Module, render-step
+  never when the module is shared. Threads React's scheduler (`@rbxts-js/scheduler`) creates are expected to
+  stay alive and are not reported. The check runs after `afterEach` (Lunit reports a test's end before running
+  it), so whatever a test cleans up in `@AfterEach` is not a leak. `report` cancels nothing; `off` stops tracking threads. Module, render-step
   and instance reclaim are unaffected by this setting.
 - **Render steps.** Render steps a test bound through RunService as `@rbxts/services` hands it out, and never
   unbound, are unbound. (`game:GetService("RunService")` called directly is not tracked.)

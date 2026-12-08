@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.2
+
+### Fixed
+
+- **The live-sync leak check runs after `afterEach`.** Lunit 4.x reports a test's end (`onTestEnd`) before
+  `TestClassRunner.runOnce` runs `afterEach`, and the check ran there. Every test that cleaned up in
+  `@AfterEach` was reported as a LEAK, and its threads could be cancelled before its teardown ran. The job now
+  wraps `runOnce`, takes its instance snapshot before `beforeEach` and checks once `afterEach` has run. Without
+  `runOnce` (another Lunit layout), it checks at the next test's start or the end of the class. A test's live
+  result is sent after the check, so `failOnLeak` shows in it.
+- **React's scheduler is no longer reported.** Threads `@rbxts-js/scheduler` creates are expected to stay alive,
+  so they get no LEAK line.
+
 ## 0.12.1
 
 ### Fixed

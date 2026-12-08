@@ -228,8 +228,19 @@ finished thread (with everything it references) is no longer kept for the run.
 **Ownership.** Each test method already runs on its own thread with a guard
 (the per-test timeout). Every thread created through the task/coroutine shims
 inherits its creator's guard, and the guard now keeps a weak set of them. The
-test's `onTestEnd` hook runs after Lunit has run `afterEach`, so anything still
-owned there was left behind.
+leak check runs once the test's `afterEach` has run, so anything still owned
+then was left behind. Lunit (4.x) calls the reporter's `onTestEnd` from
+`runTestMethod`, *before* `TestClassRunner.runOnce` runs `afterEach`, so the
+check cannot run there. The job wraps `runOnce` (from Lunit's
+`lib/runner/class`, already in the require cache once Lunit has loaded). The
+instance snapshot is taken before `beforeEach`, and the check runs when the
+promise `runOnce` returns settles, through `finally`, which passes the result
+or rejection on unchanged. If `runOnce` cannot be found (another Lunit layout),
+each test's check waits for the next test's start, or the end of its class.
+That is still after `afterEach`, but anything the next test's `beforeEach`
+creates is then counted against the previous test. The test's live result line
+is sent after the check, so `failOnLeak` shows in it. With every check off, a
+test settles at `onTestEnd`, as before reclaiming.
 
 - **Threads** (`lunit.studio.reclaim.threads`). When a shim adopts a thread
   it also records the module that created it: the innermost frame on the
@@ -244,7 +255,11 @@ owned there was left behind.
   leaving the require cache (the test module and the evictable set below,
   or just the test module when module reclaim is off) are cancelled, because
   nothing can reach those modules again. Threads a retained, shared module
-  created are never cancelled before the run ends. Under `report` nothing is
+  created are never cancelled before the run ends. Threads created by
+  `@rbxts-js/scheduler` (React's scheduler, which re-arms itself with
+  `task.delay`/`task.defer` for every frame of work) are expected to stay
+  alive: they get no LEAK line and are not counted, though they still go
+  with their module when it leaves the cache. Under `report` nothing is
   cancelled. Under `off` threads are not tracked. `failOnLeak` ignores threads
   another module created. The LEAK line names where the first two were
   suspended.

@@ -6,6 +6,7 @@
 --   args[2]: job with every reclaim on, instances "report", failOnLeak
 --   args[3]: job with reclaim off (the job as it was before reclaiming)
 --   args[4]: job with every reclaim on but threads "report"
+--   (run 5 reuses args[1] with Lunit's runOnce out of reach: the fallback)
 -- Threads: only the ones a test module's own code started are cancelled when
 -- a test ends. A scheduler a library starts on first use (React's) runs on:
 -- cancelled when the module that loaded it leaves the cache, never when the
@@ -38,10 +39,15 @@ end
 return TS
 ]])
 local scope = node('Folder', '@rbxts', node('Folder', 'node_modules', rs))
--- Like Lunit: each test method in name order, then afterEach, then the report.
--- It loads a helper of its own first, so that helper is shared by every test.
-node('ModuleScript', 'lunit', scope, [[
+-- Like Lunit 4.0.2: each test method in name order through
+-- TestClassRunner.runOnce (lib/runner/class), which runs beforeEach, the test
+-- (whose runTestMethod calls the reporter's onTestEnd), then afterEach, and
+-- returns a promise. It loads a helper of its own first, so that helper is
+-- shared by every test.
+local lunitModule = node('ModuleScript', 'lunit', scope, [[
 require(script.Parent.lunitShared)
+-- (Run 5 renames lib, so the job cannot find runOnce to wrap.)
+local TestClassRunner = require((script:FindFirstChild("lib") or script:FindFirstChild("internal")).runner.class).TestClassRunner
 return { TestRunner = { fromClasses = function(self, classes)
 	return { run = function(self, options)
 		local cls = classes[1]
@@ -50,16 +56,41 @@ return { TestRunner = { fromClasses = function(self, classes)
 			if method.options.isTest then table.insert(names, method.name or key) end
 		end
 		table.sort(names)
-		local instance = setmetatable({}, { __index = cls })
+		local runner = { cls = cls, instance = setmetatable({}, { __index = cls }) }
 		for _, name in names do
-			options.reporter:onTestStart(name)
-			local ok, err = pcall(function() return cls[name](instance) end)
-			if cls.afterEach then cls.afterEach(instance) end
-			options.reporter:onTestEnd(name, { passed = ok, label = name, elapsedTimeMs = 0, errorMessage = (not ok) and tostring(err) or nil })
+			TestClassRunner.runOnce(runner, name, options):await()
 		end
 		return { expect = function() return { numTestsFailed = 0 } end }
 	end }
 end } }
+]])
+local lunitLib = node('Folder', 'lib', lunitModule)
+node('ModuleScript', 'class', node('Folder', 'runner', lunitLib), [[
+local function resolved(...)
+	local values = table.pack(...)
+	local promise
+	promise = {
+		await = function() return true, table.unpack(values, 1, values.n) end,
+		andThen = function(_, fn) return resolved(fn(table.unpack(values, 1, values.n))) end,
+		finally = function(_, fn) fn() return promise end,
+	}
+	return promise
+end
+local TestClassRunner = {}
+function TestClassRunner.runTestMethod(self, name, options)
+	options.reporter:onTestStart(name)
+	local ok, err = pcall(function() return self.cls[name](self.instance) end)
+	local result = { passed = ok, label = name, elapsedTimeMs = 0, errorMessage = (not ok) and tostring(err) or nil }
+	options.reporter:onTestEnd(name, result)
+	return result
+end
+function TestClassRunner.runOnce(self, name, options)
+	if self.cls.beforeEach then self.cls.beforeEach(self.instance) end
+	local result = TestClassRunner.runTestMethod(self, name, options)
+	if self.cls.afterEach then self.cls.afterEach(self.instance) end
+	return resolved(result)
+end
+return { TestClassRunner = TestClassRunner }
 ]])
 node('ModuleScript', 'lunitShared', scope, [[
 HARNESS.sharedLoads += 1
@@ -72,6 +103,20 @@ return { startLoop = function()
 			task.wait(0.01)
 		end
 	end)
+end }
+]])
+-- @rbxts-js/scheduler (React's): re-arms itself with task.delay for every
+-- frame of work. Its threads are expected to stay alive: never reported.
+node('ModuleScript', 'scheduler', node('Folder', '@rbxts-js', scope.Parent), [[
+local armed = false
+local function work()
+	HARNESS.schedulerTicks += 1
+	task.delay(0.01, work)
+end
+return { schedule = function()
+	if armed then return end
+	armed = true
+	task.delay(0, work)
 end }
 ]])
 -- Like React's scheduler: one thread, started by the first mount, renders
@@ -97,12 +142,20 @@ node('ModuleScript', 'react.test', rs, [[
 local TS = require(script.Parent:FindFirstChild("RuntimeLib"))
 local React = TS.import(script, script.Parent, "reactLike")
 local shared = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts"), "lunitShared")
+local Scheduler = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts-js"), "scheduler")
 local Mounts = setmetatable({}, { __tostring = function() return "Mounts" end })
 local function test(name) return { name = name, options = { isTest = true } } end
 Mounts["lunit:method:test"] = {
 	a_mount_one = test("a_mount_one"), b_mount_two = test("b_mount_two"),
 	c_shared = test("c_shared"), d_shared_runs = test("d_shared_runs"),
+	e_scheduler = test("e_scheduler"),
 }
+function Mounts.e_scheduler()
+	Scheduler.schedule()
+	local before = HARNESS.schedulerTicks
+	task.wait(0.05)
+	assert(HARNESS.schedulerTicks > before, "the scheduler runs")
+end
 local function mounts(name)
 	local root = React.mount(name)
 	local begin = os.clock()
@@ -143,8 +196,30 @@ local Leaky = setmetatable({}, { __tostring = function() return "Leaky" end })
 local function test(name) return { name = name, options = { isTest = true } } end
 Leaky["lunit:method:test"] = {
 	a_thread = test("a_thread"), b_render = test("b_render"), c_instance = test("c_instance"),
-	d_clean = test("d_clean"), e_script = test("e_script"),
+	d_clean = test("d_clean"), e_script = test("e_script"), f_teardown = test("f_teardown"),
 }
+-- Leaves a part and a loop for its afterEach to clean up: nothing to report,
+-- and the loop is still running when afterEach comes to stop it.
+function Leaky.f_teardown(self)
+	local part = Instance.new("Part")
+	part.Name = "Fixture"
+	part.Parent = game:FindFirstChild("Workspace")
+	self.fixture = part
+	self.loop = task.spawn(function()
+		while true do task.wait(0.01) end
+	end)
+end
+function Leaky.afterEach(self)
+	if self.loop then
+		HARNESS.teardownSawLoop = coroutine.status(self.loop)
+		task.cancel(self.loop)
+		self.loop = nil
+	end
+	if self.fixture then
+		self.fixture:Destroy()
+		self.fixture = nil
+	end
+end
 -- A background loop nobody stops.
 function Leaky.a_thread()
 	task.spawn(function()
@@ -203,7 +278,7 @@ function StateB.sees() end
 return StateB
 ]])
 
-local HARNESS = { ticks = 0, cacheLoads = 0, sharedLoads = 0, maxItems = 0, sharedTicks = 0 }
+local HARNESS = { ticks = 0, cacheLoads = 0, sharedLoads = 0, maxItems = 0, sharedTicks = 0, schedulerTicks = 0, teardownSawLoop = nil }
 local bound = {}
 local RunService = {}
 function RunService:BindToRenderStep(name, _priority, fn) bound[name] = fn end
@@ -250,6 +325,7 @@ end
 
 local function reset()
 	HARNESS.ticks, HARNESS.cacheLoads, HARNESS.sharedLoads, HARNESS.maxItems, HARNESS.sharedTicks = 0, 0, 0, 0, 0
+	HARNESS.schedulerTicks, HARNESS.teardownSawLoop = 0, nil
 	table.clear(bound)
 	for _, container in { workspace, lighting, rs } do
 		for _, name in { 'Ball', 'FromLoad', 'Synced' } do
@@ -286,7 +362,7 @@ end
 -- 1. Everything reclaimed, instances destroyed.
 do
 	local output, byLabel = run(process.args[1])
-	for _, label in { 'a_thread', 'b_render', 'c_instance', 'd_clean', 'e_script', 'only', 'sees', 'a_mount_one', 'b_mount_two', 'c_shared', 'd_shared_runs' } do
+	for _, label in { 'a_thread', 'b_render', 'c_instance', 'd_clean', 'e_script', 'only', 'sees', 'a_mount_one', 'b_mount_two', 'c_shared', 'd_shared_runs', 'e_scheduler', 'f_teardown' } do
 		assert(byLabel[label] and byLabel[label].status == 'passed', label .. ' must pass: ' .. tostring(byLabel[label] and byLabel[label].message))
 	end
 	-- Threads: the loop is cancelled once the test ends, and named.
@@ -303,6 +379,15 @@ do
 	has(output, '[lunit] LEAK Leaky > e_script: 1 instance(s) in ReplicatedStorage: Folder "Synced" (kept: holds scripts)')
 	assert(rs:FindFirstChild('Synced') ~= nil, 'a tree holding scripts is never destroyed')
 	lacks(output, 'LEAK Leaky > d_clean')
+	-- The leak check runs after afterEach (Lunit calls onTestEnd before it):
+	-- what afterEach cleans up is no leak, and is not cancelled before it runs.
+	lacks(output, 'LEAK Leaky > f_teardown')
+	assert(HARNESS.teardownSawLoop == 'suspended', 'afterEach must find its loop still running, got ' .. tostring(HARNESS.teardownSawLoop))
+	assert(workspace:FindFirstChild('Fixture') == nil)
+	-- React's scheduler is expected to stay alive: no LEAK line names it.
+	lacks(output, 'LEAK Mounts > e_scheduler')
+	lacks(output, 'scheduler (leaving')
+	lacks(output, 'started by node_modules.@rbxts-js')
 	-- Made while the module loaded: reported against the module.
 	-- (Studio names it ReplicatedStorage.moduleLeak.test; this harness's game is a Folder.)
 	has(output, 'ReplicatedStorage.moduleLeak.test (module load, BeforeAll or AfterAll): 1 instance(s) in Lighting: Folder "FromLoad" (destroyed)')
@@ -344,6 +429,8 @@ do
 	assert(byLabel.a_mount_one.status == 'passed' and byLabel.c_shared.status == 'passed',
 		'failOnLeak must not fail a test for a thread a library started: ' .. tostring(byLabel.a_mount_one.message))
 	assert(byLabel.b_mount_two.status == 'passed', tostring(byLabel.b_mount_two.message))
+	assert(byLabel.f_teardown.status == 'passed', 'cleaned up in afterEach is no leak: ' .. tostring(byLabel.f_teardown.message))
+	assert(byLabel.e_scheduler.status == 'passed', tostring(byLabel.e_scheduler.message))
 	lacks(output, '[lunit] memory')
 	print('reclaim (report, failOnLeak) checks passed')
 end
@@ -374,6 +461,20 @@ do
 	has(output, 'Part "Ball" (destroyed)')
 	assert(HARNESS.cacheLoads == 2, 'module reclaim still runs with threads on report')
 	print('reclaim (threads report) checks passed')
+end
+-- 5. Lunit's runOnce out of reach (another Lunit layout): each test's check
+-- waits for the next test's start, or the class's end; still after afterEach.
+do
+	lunitLib.Name = 'internal'
+	local output, byLabel = run(process.args[1])
+	lunitLib.Name = 'lib'
+	assert(byLabel.f_teardown.status == 'passed' and byLabel.b_mount_two.status == 'passed')
+	lacks(output, 'LEAK Leaky > f_teardown')
+	assert(HARNESS.teardownSawLoop == 'suspended', 'afterEach must find its loop still running, got ' .. tostring(HARNESS.teardownSawLoop))
+	has(output, '[lunit] LEAK Leaky > a_thread: 1 thread(s) still alive, cancelled (at ReplicatedStorage.leaky.test:')
+	has(output, '[lunit] LEAK Leaky > c_instance: 1 instance(s) in Workspace: Part "Ball" (destroyed)')
+	lacks(output, 'LEAK Mounts > e_scheduler')
+	print('reclaim (runOnce fallback) checks passed')
 end
 print('Live-sync reclaim checks passed')
 process.exit(0)

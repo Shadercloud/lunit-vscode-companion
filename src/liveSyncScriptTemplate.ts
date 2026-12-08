@@ -691,6 +691,26 @@ local function sweepInstances(before, leaks)
 		end
 	end
 end
+-- Threads a package creates that are meant to outlive a test, so they are
+-- neither reported nor cancelled after a test: React's scheduler
+-- (@rbxts-js/scheduler) re-arms itself with task.delay/defer on every frame
+-- of work. They still go when their module leaves the require cache.
+local EXPECTED_THREAD_PACKAGES = { ["@rbxts-js"] = { scheduler = true } }
+local expectedCreators = setmetatable({}, { __mode = "k" })
+local function expectedCreator(module)
+	if not module then return false end
+	local known = expectedCreators[module]
+	if known ~= nil then return known end
+	local found, ancestor = false, module
+	while ancestor ~= nil and ancestor ~= root do
+		local parent = ancestor.Parent
+		local packages = parent and EXPECTED_THREAD_PACKAGES[parent.Name]
+		if packages and packages[ancestor.Name] then found = true break end
+		ancestor = parent
+	end
+	expectedCreators[module] = found
+	return found
+end
 local function creatorNames(creators)
 	local names = {}
 	for module in creators do
@@ -710,7 +730,9 @@ local function sweepThreads(set, testModule, leaks, notes)
 		if thread ~= coroutine.running() and coroutine.status(thread) ~= "dead" then
 			local creator = threadCreator[thread]
 			reportedThreads[thread] = true
-			if THREAD_POLICY == "on" and creator ~= nil and creator == testModule then
+			if expectedCreator(creator) then
+				-- Meant to keep running (EXPECTED_THREAD_PACKAGES): not a leak.
+			elseif THREAD_POLICY == "on" and creator ~= nil and creator == testModule then
 				cancelled += 1
 				if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
 				pcall(task.cancel, thread)
@@ -746,10 +768,12 @@ local function cancelModuleThreads(creators, leaks)
 		local creator = threadCreator[thread]
 		if creator and creators[creator] and thread ~= coroutine.running() and thread ~= watchdogThread
 			and coroutine.status(thread) ~= "dead" then
-			count += 1
-			if not reportedThreads[thread] then fresh += 1 end
-			if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
-			by[creator] = true
+			if not expectedCreator(creator) then
+				count += 1
+				if not reportedThreads[thread] then fresh += 1 end
+				if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
+				by[creator] = true
+			end
 			pcall(task.cancel, thread)
 			threads[thread] = nil
 		end
@@ -905,13 +929,71 @@ local function finishModule(record, original)
 		end
 	end
 end
+-- The hooks of the class running now, for Lunit's runOnce (wrapRunOnce).
+local activeHooks = nil
+-- With no leak check, a test settles at onTestEnd, as before reclaiming.
+local LEAK_CHECKS = RECLAIM_RENDER_STEPS or INSTANCE_POLICY ~= "off" or THREAD_POLICY ~= "off"
 local function testHooks(className, testModule)
 	local testStarted = os.clock()
-	local instancesBefore = nil
+	local instancesBefore, pending = nil, nil
+	-- The test that just ended, once its afterEach has run: what is still here
+	-- was left behind. Lunit (4.x) calls onTestEnd from runTestMethod, before
+	-- runOnce runs afterEach, so this waits for the end of runOnce (wrapRunOnce).
+	-- Without that hook it waits for the next test's start, or the class's end.
+	-- The test's live result goes out here, so failOnLeak shows in it.
+	local function settle()
+		local ended = pending
+		pending = nil
+		if ended == nil then return end
+		local label, testResult, guard = ended.label, ended.result, ended.guard
+		local leaks, notes = {}, {}
+		if guard then
+			sweepThreads(guard.threads, testModule, leaks, notes)
+			sweepRenderSteps(guard, leaks)
+		end
+		if INSTANCE_POLICY ~= "off" then sweepInstances(ended.instancesBefore, leaks) end
+		if #leaks + #notes > 0 then
+			leakTotals.tests += 1
+			local all = table.clone(leaks)
+			table.move(notes, 1, #notes, #all + 1, all)
+			log("LEAK " .. className .. " > " .. tostring(label) .. ": " .. table.concat(all, "; "))
+		end
+		if #leaks > 0 and FAIL_ON_LEAK and type(testResult) == "table" and testResult.passed and not testResult.skipped then
+			testResult.passed = false
+			testResult.errorMessage = "left something behind (lunit.studio.reclaim.failOnLeak): " .. table.concat(leaks, "; ")
+		end
+		testsRun += 1
+		if MEMORY_LOG_EVERY > 0 and testsRun % MEMORY_LOG_EVERY == 0 then
+			memoryLine("after " .. testsRun .. " test(s), in " .. className)
+		end
+		if type(testResult) == "table" then
+			local status = testResult.skipped and "skipped" or (testResult.passed and "passed" or "failed")
+			table.insert(LUNIT_OUTPUT_BUFFER, LIVE_RESULT_MARKER .. table.concat({
+				lunitB64Encode(className),
+				lunitB64Encode(testResult.label or label),
+				status,
+				tostring(math.floor((testResult.elapsedTimeMs or 0) + 0.5)),
+				testResult.errorMessage ~= nil and lunitB64Encode(testResult.errorMessage) or "",
+			}, "\\t"))
+		end
+	end
+	local function settleSafely()
+		local settled, err = pcall(settle)
+		if not settled then log("ERROR: leak check failed: " .. tostring(err)) end
+	end
 	return {
-		onTestStart = function(label)
-			lunitYieldBetweenClasses()
+		-- From wrapRunOnce: before beforeEach, and after afterEach.
+		beforeRun = function()
+			settleSafely()
 			if INSTANCE_POLICY ~= "off" then instancesBefore = snapshotContainers() end
+		end,
+		afterRun = settleSafely,
+		-- After the class (and the fallback's last test).
+		finish = settleSafely,
+		onTestStart = function(label)
+			settleSafely()
+			lunitYieldBetweenClasses()
+			if INSTANCE_POLICY ~= "off" and instancesBefore == nil then instancesBefore = snapshotContainers() end
 			owner.currentTest = className .. " > " .. tostring(label)
 			table.insert(LUNIT_OUTPUT_BUFFER, LIVE_START_MARKER .. lunitB64Encode(className) .. "\\t" .. lunitB64Encode(label))
 			testStarted = os.clock()
@@ -921,50 +1003,45 @@ local function testHooks(className, testModule)
 		onTestEnd = function(label, testResult)
 			local took = os.clock() - testStarted
 			owner.currentTest = nil
-			-- Runs after the test's afterEach: what is still here was left behind.
-			local leaks, notes = {}, {}
-			local guard = currentGuard
+			pending = { label = label, result = testResult, guard = currentGuard, instancesBefore = instancesBefore }
 			currentGuard = nil
-			if guard then
-				sweepThreads(guard.threads, testModule, leaks, notes)
-				sweepRenderSteps(guard, leaks)
-			end
-			if INSTANCE_POLICY ~= "off" then
-				sweepInstances(instancesBefore, leaks)
-				instancesBefore = nil
-			end
-			if #leaks + #notes > 0 then
-				leakTotals.tests += 1
-				local all = table.clone(leaks)
-				table.move(notes, 1, #notes, #all + 1, all)
-				log("LEAK " .. className .. " > " .. tostring(label) .. ": " .. table.concat(all, "; "))
-			end
-			if #leaks > 0 then
-				if FAIL_ON_LEAK and type(testResult) == "table" and testResult.passed and not testResult.skipped then
-					testResult.passed = false
-					testResult.errorMessage = "left something behind (lunit.studio.reclaim.failOnLeak): " .. table.concat(leaks, "; ")
-				end
-			end
-			testsRun += 1
-			if MEMORY_LOG_EVERY > 0 and testsRun % MEMORY_LOG_EVERY == 0 then
-				memoryLine("after " .. testsRun .. " test(s), in " .. className)
-			end
-			if type(testResult) == "table" then
-				local status = testResult.skipped and "skipped" or (testResult.passed and "passed" or "failed")
-				table.insert(LUNIT_OUTPUT_BUFFER, LIVE_RESULT_MARKER .. table.concat({
-					lunitB64Encode(className),
-					lunitB64Encode(testResult.label or label),
-					status,
-					tostring(math.floor((testResult.elapsedTimeMs or 0) + 0.5)),
-					testResult.errorMessage ~= nil and lunitB64Encode(testResult.errorMessage) or "",
-				}, "\\t"))
-			end
+			instancesBefore = nil
+			if not LEAK_CHECKS then settleSafely() end
 			if SLOW_TEST_WARNING_SECONDS > 0 and took >= SLOW_TEST_WARNING_SECONDS then
 				log(string.format("WARNING: slow test %s > %s took %.1f s. A test that runs this long without yielding blocks Studio (and the bridge heartbeat); tag it Slow or make it yield. (lunit.studio.slowTestWarningSeconds)",
 					className, tostring(label), took))
 			end
 		end,
 	}
+end
+-- Lunit's TestClassRunner.runOnce runs beforeEach, the test (whose
+-- runTestMethod calls the reporter's onTestEnd), then afterEach. Wrapped, the
+-- running class's hooks get the leak check after afterEach. Lunit's runner
+-- module is already in the cache once Lunit has loaded; anything else
+-- (another layout, a runOnce that is gone) leaves the fallback in testHooks.
+local function wrapRunOnce(frameworkCopy)
+	pcall(function()
+		local lib = frameworkCopy and frameworkCopy:FindFirstChild("lib")
+		local runner = lib and lib:FindFirstChild("runner")
+		local classModule = runner and runner:FindFirstChild("class")
+		local entry = classModule and cache[classModule]
+		local exports = entry and entry.ok and entry.value
+		local TestClassRunner = type(exports) == "table" and exports.TestClassRunner
+		if type(TestClassRunner) ~= "table" or type(TestClassRunner.runOnce) ~= "function" then return end
+		local original = TestClassRunner.runOnce
+		TestClassRunner.runOnce = function(self, ...)
+			local hooks = activeHooks
+			if hooks then hooks.beforeRun() end
+			local result = original(self, ...)
+			if hooks == nil then return result end
+			if isPromise(result) and type(result.finally) == "function" then
+				-- finally passes the result (or the rejection) on unchanged.
+				return result:finally(function() hooks.afterRun() end)
+			end
+			hooks.afterRun()
+			return result
+		end
+	end)
 end
 local loadSeconds, executionSeconds = 0, 0
 local ok, failure = xpcall(function()
@@ -1151,6 +1228,7 @@ local ok, failure = xpcall(function()
 	end
 	local lunitLoaded, lunit = boundedLoad("@rbxts/lunit", runtime.import, copies[runtimes[1]], copies[framework])
 	if not lunitLoaded then error(lunit, 0) end
+	if LEAK_CHECKS then wrapRunOnce(copies[framework]) end
 	loadSeconds += os.clock() - loadStart
 	owner.phase = "tests"
 	local classesLeftOut, testsLeftOut, slowLeftOut = 0, 0, 0
@@ -1194,7 +1272,11 @@ local ok, failure = xpcall(function()
 				local executionStart = os.clock()
 				local remaining = DEADLINE_SECONDS - (os.clock() - started)
 				guardTests(cls)
-				local status, err = bounded(math.max(remaining, 0), lunitRunClass, lunit, cls, className, testHooks(className, copy))
+				local hooks = testHooks(className, copy)
+				activeHooks = hooks
+				local status, err = bounded(math.max(remaining, 0), lunitRunClass, lunit, cls, className, hooks)
+				activeHooks = nil
+				hooks.finish()
 				owner.currentTest = nil
 				executionSeconds += os.clock() - executionStart
 				if status == "timeout" then
