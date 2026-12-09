@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.12.3
+
+### Added
+
+- **Studio health check** (**`lunit.studio.healthCheck`**, default on). Late in a long session Studio can stop
+  running tweens and layout passes while still running frames. Every tween- or layout-driven test then fails,
+  alone and with reclaim off, and passes again after a restart. Before each live-sync job the job now checks
+  that a 0.1 s TweenService tween finishes and that one layout pass updates a property, within 2 s. A Studio
+  that fails runs no tests: the run stops with `Studio's tweens have stalled; restart Studio and rerun`. The
+  check runs again after a job with a failing test, and after every job of a chunked run. About 0.1 s per job.
+- **The environment verdict.** When the check fails, the report says so instead of listing test failures. Tests
+  that failed in the job during which Studio stalled are errored, printed as `ENV` instead of `FAIL`, with the
+  finding first and their own failure kept below it as a possible symptom. Tests that never ran are `ENV` too.
+  The summary ends with `Verdict: environment` and counts them (`2 errored (2 environment)`); `--json` carries
+  `environment` on the summary and on each such test. A Studio already stalled when the run begins is exit
+  code 2 (the run could not be performed). Passes, and failures from jobs before the stall, keep their
+  verdicts.
+- **Where a stall began.** In a chunked run each job logs its health before and after its tests and what it
+  reclaimed (threads cancelled at a test's and a module's end, threads left running, render steps, instances,
+  modules dropped). The run stops at the first failed check and says whether the stall began during a chunk
+  or between two chunks.
+
+### Changed
+
+- **Long live-sync runs split themselves into jobs.** `lunit.studio.chunkSize` now defaults to `auto`: a run
+  of more than 2000 tests becomes Studio jobs of about 2000 tests (whole test modules). A plain `--studio`
+  run of a large suite no longer ends at `lunit.studio.liveSync.timeoutSeconds`, which bounds each job, not
+  the run. A run that fits in one job is unchanged. `--chunk-size N` and a number in the setting still decide;
+  `0` is one job, and `--chunk-size auto` asks for the default.
+
+### Fixed
+
+- **Threads shared libraries start are no longer LEAK lines.** 0.12.2 left out React's scheduler by looking
+  for a folder named `scheduler` under `@rbxts-js`. Rojo syncs that package as `Scheduler` (its nested project
+  file renames it), so in a real place the exclusion never matched, in full, chunked and filtered runs alike,
+  and no other library (`@rbxts/ripple`'s `spawn`, say) was covered at all. A thread started by a module under
+  `node_modules` or `rbxts_include`, outside the test module's own package, now gets no LEAK line for the test
+  or its module and is not counted as a leak. The run prints one line instead, naming those modules. Such
+  threads still go when their module leaves the require cache. Leaks from the test module's own code, and
+  threads other project modules start, are reported as before.
+
 ## 0.12.2
 
 ### Fixed

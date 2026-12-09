@@ -139,8 +139,16 @@ ${cliCommand(cliLauncherPath, '--studio')}
   a render step or an instance behind (the runner cleaned it up). Fix it at
   the source: stop the thread, unbind the render step, destroy the instance
   in teardown. "left running (started by <module>, not this test's code)"
-  is a thread a library started (React's scheduler, for one): it is expected
-  and needs no fix in the test.
+  is a thread another module of the project started. Threads shared
+  libraries start (React's scheduler, for one) get no LEAK line, only one
+  count at the end of the run: they need no fix.
+- "Studio's tweens have stalled; restart Studio and rerun", \`ENV\` result
+  lines or "Verdict: environment" mean Roblox Studio itself stopped running
+  tweens or layout passes (it can, late in a long session). Those tests were
+  not judged: do not debug or change them. Ask the user to restart Studio,
+  then rerun.
+- A long \`--studio\` run is split into Studio jobs on its own; no
+  \`--chunk-size\` is needed for it to finish.
 - If a Studio run is refused because another live-sync run is executing, and
   no run of yours is in progress, \`... --cancel\` releases it at once. Never
   ask for a VS Code reload or a Studio restart for that.

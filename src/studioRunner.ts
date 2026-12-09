@@ -10,7 +10,7 @@ import { buildLiveSyncJobScript, moduleNameForTestFile } from './liveSyncScriptT
 import { SlowTestFilter, TestSelection } from './luauTestFilterTemplate';
 import { RunOutcome } from './luneRunner';
 import { runCommand } from './processRunner';
-import { LiveEvent, parseLiveLine, parseResultLines, STALE_MARKER } from './resultProtocol';
+import { EnvironmentProblem, HealthCheck, LiveEvent, parseHealthLines, parseLibraryThreadLines, parseLiveLine, parseResultLines, STALE_MARKER } from './resultProtocol';
 import { chooseStudio, describeRouting, modulesForFiles, readLatestBuildStamp, workspaceKeyFor, writeBuildStamp } from './studioRouting';
 import { isRojoServeRunning } from './rojoDetect';
 import { describeToolFailure } from './toolDiagnostics';
@@ -374,8 +374,15 @@ export interface StudioRouting {
 	/** Files of every test in the workspace (the test root). */
 	allFiles?: readonly string[];
 	/** `--chunk-size`: overrides lunit.studio.chunkSize for this run. */
-	chunkSize?: number;
+	chunkSize?: number | 'auto';
 }
+
+/**
+ * With `lunit.studio.chunkSize` on "auto": a run of more tests than this is
+ * split into jobs of about this many. `lunit.studio.liveSync.timeoutSeconds`
+ * bounds each job, so a long run is no longer cut off by one timeout.
+ */
+export const AUTO_CHUNK_TESTS = 2000;
 
 /** Pause between the jobs of a chunked run; a setting-free knob for tests. */
 export const liveSyncTiming = { chunkPauseMs: 2000 };
@@ -392,9 +399,10 @@ export interface LiveSyncJobPlan {
  * The Studio jobs a live-sync run is split into: one, unless `chunkSize` is
  * set and the run has more tests than that. Then whole test modules, in the
  * order the run lists them, go into jobs of about `chunkSize` tests each.
- * `runFiles` names each test's file once per test.
+ * "auto" is AUTO_CHUNK_TESTS. `runFiles` names each test's file once per test.
  */
-export function planLiveSyncJobs(chunkSize: number, runFiles: readonly string[] | undefined, selectedModules?: ReadonlySet<string>): LiveSyncJobPlan[] {
+export function planLiveSyncJobs(requested: number | 'auto', runFiles: readonly string[] | undefined, selectedModules?: ReadonlySet<string>): LiveSyncJobPlan[] {
+	const chunkSize = requested === 'auto' ? AUTO_CHUNK_TESTS : requested;
 	const single: LiveSyncJobPlan[] = [{ modules: selectedModules ? [...selectedModules] : undefined, strict: false, tests: runFiles?.length ?? 0 }];
 	if (!(chunkSize > 0) || !runFiles || runFiles.length <= chunkSize) {
 		return single;
@@ -511,6 +519,46 @@ async function runViaLiveSync(
 
 	const jobs = planLiveSyncJobs(routing.chunkSize ?? config.studio.chunkSize, routing.runFiles, selectedModules);
 	const outputs: string[] = [];
+	// One line for the whole run, not one per test: threads shared libraries
+	// started are not leaks (see the job's noteLibraryThread).
+	const reportLibraryThreads = () => {
+		const library = parseLibraryThreadLines(outputs.join('\n'));
+		if (library.threads > 0) {
+			onOutput(`[lunit] ${library.threads} thread(s) started by shared libraries (${library.creators.join(', ')}) outlived a test. They are not leaks and are not listed as such${library.cancelled > 0 ? `; ${library.cancelled} were cancelled when their module left the require cache` : ''}.\n`);
+		}
+	};
+	// Studio stopped running tweens or layout (the job's health check): the run
+	// stops here, and what it could not judge is an environment problem, not a
+	// test failure.
+	let healthyAfterPrevious = false;
+	const stalled = (index: number, check: HealthCheck, jobOutput: string): RunOutcome => {
+		const chunked = jobs.length > 1;
+		const which = chunked ? `chunk ${index + 1}/${jobs.length}` : 'the run';
+		const began = check.phase === 'after'
+			? `Studio passed the check before ${which} and failed it after, so the stall began while ${chunked ? 'that chunk' : 'it'} ran`
+			: index > 0 && healthyAfterPrevious
+				? `Studio passed the check after chunk ${index} and failed it before chunk ${index + 1}, so the stall began between them (during the job's cleanup or the pause)`
+				: index > 0
+					? `Studio failed the check before ${which}`
+					: 'Studio was already stalled when the run began';
+		const suspects = check.phase === 'after'
+			? parseResultLines(jobOutput).filter((record) => record.status === 'failed').map((record) => ({ className: record.className, label: record.label }))
+			: [];
+		const notRun = jobs.length - index - (check.phase === 'after' ? 1 : 0);
+		const environment: EnvironmentProblem = { message: check.message, detail: `${began}. Measured: ${check.detail}.`, suspects };
+		const consequences = [
+			suspects.length > 0 ? `${suspects.length} test(s) that failed in ${which} are reported as environment errors, not failures` : undefined,
+			chunked && notRun > 0 ? `${notRun} chunk(s) were not run` : undefined,
+		].filter((part): part is string => part !== undefined);
+		onOutput(`[lunit] ENVIRONMENT: ${check.message}. ${began}.${consequences.length > 0 ? ` ${consequences.join('; ')}.` : ''} (lunit.studio.healthCheck turns this check off.)\n`);
+		const output = outputs.join('\n');
+		reportLibraryThreads();
+		if (parseResultLines(output).length === 0) {
+			// Nothing was judged at all: the run could not be performed.
+			return { code: 2, output, timedOut: false, cancelled: false, error: `${check.message}. ${environment.detail}`, environment };
+		}
+		return { code: 1, output, timedOut: false, cancelled: false, unfinishedMessage: `Not run: ${check.message}.`, environment };
+	};
 	for (const [index, job] of jobs.entries()) {
 		if (jobs.length > 1) {
 			if (index > 0) {
@@ -542,6 +590,9 @@ async function runViaLiveSync(
 						? { modules: config.studio.reclaim.modules, threads: config.studio.reclaim.threads, renderSteps: true, instances: config.studio.reclaim.instances, failOnLeak: config.studio.reclaim.failOnLeak }
 						: undefined,
 					memoryLogEveryTests: config.studio.memoryLogEveryTests,
+					// Every job of a chunked run is checked after its tests too, so a
+					// stall is pinned to the chunk it began in.
+					healthCheck: config.studio.healthCheck ? (jobs.length > 1 ? 'always' : 'failures') : undefined,
 				}),
 				(config.studio.liveSync.timeoutSeconds + LIVE_SYNC_REPORT_GRACE_SECONDS + (stamp !== undefined ? stampTimeoutSeconds : 0)) * 1000,
 				token,
@@ -583,8 +634,15 @@ async function runViaLiveSync(
 		}
 		onOutput(output + '\n');
 		outputs.push(output);
+		const health = parseHealthLines(output);
+		const failedCheck = health.find((check) => check.status === 'stalled');
+		if (failedCheck) {
+			return stalled(index, failedCheck, output);
+		}
+		healthyAfterPrevious = health.some((check) => check.phase === 'after' && check.status === 'ok');
 	}
 	const output = outputs.join('\n');
+	reportLibraryThreads();
 	if (jobs.length > 1) {
 		const leaks = output.split('\n').filter((line) => line.startsWith('[lunit] LEAK ')).length;
 		onOutput(`[lunit] ran ${jobs.length} chunks.${leaks > 0 ? ` ${leaks} test(s) or test module(s) left something behind across them; see the LEAK lines.` : ''}\n`);

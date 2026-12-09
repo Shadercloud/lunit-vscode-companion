@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { buildStudioPluginScript } = require('../out/studioPluginTemplate');
 const { buildLiveSyncJobScript } = require('../out/liveSyncScriptTemplate');
+const { buildLuauStudioHealthHelpers } = require('../out/luauStudioHealthTemplate');
 
 async function main() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lunit-regression-'));
@@ -47,6 +48,20 @@ async function main() {
 		const reclaim = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/liveSyncReclaim.luau', ...reclaimJobs], { stdio: 'inherit', timeout: 60000 });
 		if (reclaim.error) throw reclaim.error;
 		if (reclaim.status !== 0) return reclaim.status ?? 1;
+		const healthCheck = path.join(dir, 'health-check.luau');
+		fs.writeFileSync(healthCheck, buildLuauStudioHealthHelpers(0.3) + '\nreturn lunitStudioHealth\n');
+		const healthJobs = [
+			{ healthCheck: 'failures' },
+			{ healthCheck: 'always', reclaim: { ...all, instances: 'report' } },
+			{},
+		].map((options, index) => {
+			const file = path.join(dir, `job-health-${index}.luau`);
+			fs.writeFileSync(file, buildLiveSyncJobScript(options));
+			return file;
+		});
+		const health = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/studioHealth.luau', healthCheck, ...healthJobs], { stdio: 'inherit', timeout: 120000 });
+		if (health.error) throw health.error;
+		if (health.status !== 0) return health.status ?? 1;
 		for (const scenario of ['', 'cancel-startup', 'slow-unused-ports', 'remembered-workspace', 'remembered-unavailable', 'panel-layout-owned', 'quiet-startup', 'abandon-hung-job', 'busy-job', 'stale-stamp', 'fresh-stamp']) {
 			const selection = spawnSync(process.env.LUNE_EXE || 'lune', ['run', 'tests/pluginSelection.luau', plugin, scenario], { stdio: 'inherit' });
 			if (selection.error) throw selection.error;

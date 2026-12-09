@@ -106,8 +106,10 @@ return { startLoop = function()
 end }
 ]])
 -- @rbxts-js/scheduler (React's): re-arms itself with task.delay for every
--- frame of work. Its threads are expected to stay alive: never reported.
-node('ModuleScript', 'scheduler', node('Folder', '@rbxts-js', scope.Parent), [[
+-- frame of work. A shared library's threads are not a test's leak: never on a
+-- LEAK line. Named and nested as Rojo syncs the real package (its nested
+-- project file renames the folder to "Scheduler").
+node('ModuleScript', 'default', node('Folder', 'SchedulerHostConfig', node('Folder', 'forks', node('Folder', 'Scheduler', node('Folder', '@rbxts-js', scope.Parent)))), [[
 local armed = false
 local function work()
 	HARNESS.schedulerTicks += 1
@@ -142,7 +144,7 @@ node('ModuleScript', 'react.test', rs, [[
 local TS = require(script.Parent:FindFirstChild("RuntimeLib"))
 local React = TS.import(script, script.Parent, "reactLike")
 local shared = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts"), "lunitShared")
-local Scheduler = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts-js"), "scheduler")
+local Scheduler = TS.import(script, script.Parent:FindFirstChild("node_modules"):FindFirstChild("@rbxts-js"), "Scheduler", "forks", "SchedulerHostConfig", "default")
 local Mounts = setmetatable({}, { __tostring = function() return "Mounts" end })
 local function test(name) return { name = name, options = { isTest = true } } end
 Mounts["lunit:method:test"] = {
@@ -323,6 +325,18 @@ local function results(output)
 	return byLabel
 end
 
+-- The job's count of threads shared libraries started (@@LUNIT_LIBRARY_THREADS@@).
+local function libraryThreads(output)
+	for line in output:gmatch('[^\n]+') do
+		local payload = line:match('^@@LUNIT_LIBRARY_THREADS@@(.*)$')
+		if payload then
+			local fields = string.split(payload, '\t')
+			return { threads = tonumber(fields[1]), cancelled = tonumber(fields[2]), names = b64decode(fields[3]) }
+		end
+	end
+	return nil
+end
+
 local function reset()
 	HARNESS.ticks, HARNESS.cacheLoads, HARNESS.sharedLoads, HARNESS.maxItems, HARNESS.sharedTicks = 0, 0, 0, 0, 0
 	HARNESS.schedulerTicks, HARNESS.teardownSawLoop = 0, nil
@@ -384,10 +398,19 @@ do
 	lacks(output, 'LEAK Leaky > f_teardown')
 	assert(HARNESS.teardownSawLoop == 'suspended', 'afterEach must find its loop still running, got ' .. tostring(HARNESS.teardownSawLoop))
 	assert(workspace:FindFirstChild('Fixture') == nil)
-	-- React's scheduler is expected to stay alive: no LEAK line names it.
+	-- Threads shared libraries (modules under node_modules) started are not a
+	-- test's leak: no LEAK line names them, in a test or at the module's end.
 	lacks(output, 'LEAK Mounts > e_scheduler')
-	lacks(output, 'scheduler (leaving')
-	lacks(output, 'started by node_modules.@rbxts-js')
+	lacks(output, 'LEAK Mounts > c_shared')
+	lacks(output, 'SchedulerHostConfig.default (leaving')
+	lacks(output, 'SchedulerHostConfig.default, not this test')
+	lacks(output, 'lunitShared, not this test')
+	-- They are counted once per job instead, for one line at the end of the run.
+	local library = libraryThreads(output)
+	assert(library, 'the job must count the library threads:\n' .. output)
+	assert(library.threads >= 2 and library.cancelled >= 1, 'counted ' .. library.threads .. ', cancelled ' .. library.cancelled)
+	assert(library.names:find('@rbxts-js.Scheduler.forks.SchedulerHostConfig.default', 1, true), library.names)
+	assert(library.names:find('@rbxts.lunitShared', 1, true), library.names)
 	-- Made while the module loaded: reported against the module.
 	-- (Studio names it ReplicatedStorage.moduleLeak.test; this harness's game is a Folder.)
 	has(output, 'ReplicatedStorage.moduleLeak.test (module load, BeforeAll or AfterAll): 1 instance(s) in Lighting: Folder "FromLoad" (destroyed)')
@@ -399,11 +422,9 @@ do
 	lacks(output, 'LEAK Mounts > b_mount_two')
 	has(output, 'react.test (module load, BeforeAll or AfterAll): 1 thread(s) started by ')
 	has(output, 'reactLike (leaving the require cache) still alive, cancelled (at ')
-	-- A loop a shared module started is never cancelled.
-	has(output, '[lunit] LEAK Mounts > c_shared: 1 thread(s) still alive, left running (started by ')
-	has(output, 'lunitShared, not this test\'s code; at ')
+	-- A loop a shared module started is never cancelled (d_shared_runs passed).
 	lacks(output, 'lunitShared (leaving the require cache)')
-	has(output, '[lunit] leaks: 6 test(s) and 2 test module(s) left something behind: 3 thread(s), 1 render step(s), 3 instance(s).')
+	has(output, '[lunit] leaks: 5 test(s) and 2 test module(s) left something behind: 2 thread(s), 1 render step(s), 3 instance(s).')
 	-- Modules: the helper only test modules loaded is fresh for the next one;
 	-- the one Lunit loaded first stays shared.
 	assert(HARNESS.cacheLoads == 2, 'a finished module\'s helpers must be reloaded, got ' .. HARNESS.cacheLoads)
@@ -439,6 +460,7 @@ end
 do
 	local output, byLabel = run(process.args[3])
 	lacks(output, 'LEAK')
+	lacks(output, 'LIBRARY_THREADS')
 	lacks(output, '[lunit] leaks:')
 	lacks(output, '[lunit] memory')
 	assert(byLabel.a_thread.status == 'passed')

@@ -11,6 +11,7 @@ import { detectLuneProject, LuneProjectDetection } from './luneProjectKind';
 import { resolveWorkerCount, runBlocks } from './luneScheduler';
 import { buildLuneRunnerScript } from './luneScriptTemplate';
 import { runCommand } from './processRunner';
+import { EnvironmentProblem } from './resultProtocol';
 import { buildRojoDataModelModule } from './rojoDataModelTemplate';
 import { BlockReport, createRunReport, formatReportSummary, LuneRunReport, TestIdentity } from './runReport';
 import { describeToolFailure } from './toolDiagnostics';
@@ -32,6 +33,12 @@ export interface RunOutcome {
 	 * keep their own verdicts.
 	 */
 	unfinishedMessage?: string;
+	/**
+	 * Set when Studio itself stopped working (live-sync health check): the tests
+	 * it names, and the ones never run, get an environment verdict rather than
+	 * a failure. See runReport.ts `environmentVerdict`.
+	 */
+	environment?: EnvironmentProblem;
 }
 
 /**

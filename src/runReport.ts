@@ -1,7 +1,7 @@
 import { BlockKind, BlockTest, LunePlan, moduleMatchesSource, TestRef, UnscheduledTest } from './luneBlocks';
 import { BlockStatus, BlockSummary, ModuleLoadFailure } from './luneBlockProtocol';
 import { RunOutcome } from './luneRunner';
-import { aggregateForLabel, ResultRecord } from './resultProtocol';
+import { aggregateForLabel, EnvironmentProblem, ResultRecord } from './resultProtocol';
 
 /**
  * The single source of truth for turning a run's raw output into per-test
@@ -30,6 +30,12 @@ export interface Verdict {
 	status: VerdictStatus;
 	message?: string;
 	elapsedMs?: number;
+	/**
+	 * The test was not judged because Studio itself was not working (its tweens
+	 * or layout had stalled). Always with status "errored": the run has to be
+	 * repeated in a restarted Studio before the test says anything.
+	 */
+	environment?: boolean;
 }
 
 /**
@@ -76,6 +82,45 @@ export function resolveVerdict(test: TestIdentity, records: readonly ResultRecor
 		return { status: 'errored', message: NO_RESULTS_MESSAGE };
 	}
 	return { status: 'errored', message: NO_MATCH_MESSAGE };
+}
+
+/**
+ * The environment verdict a test gets when Studio stalled during its run
+ * (`outcome.environment`), or undefined when its own verdict stands. A test
+ * that failed in the job where Studio stalled may only show a symptom, and a
+ * test that never ran says nothing: neither is a test failure. A test that
+ * passed, or failed in an earlier job, keeps its verdict.
+ */
+export function environmentVerdict(test: TestIdentity, verdict: Verdict, outcome: RunOutcome): Verdict | undefined {
+	const environment = outcome.environment;
+	if (!environment || verdict.environment) {
+		return undefined;
+	}
+	const baseLabel = test.displayName ?? test.methodName;
+	if (verdict.status === 'failed') {
+		const suspect = environment.suspects.some(
+			(entry) => entry.className === test.className && (entry.label === baseLabel || entry.label.startsWith(`${baseLabel} (`)),
+		);
+		if (!suspect) {
+			return undefined;
+		}
+		return {
+			status: 'errored',
+			environment: true,
+			elapsedMs: verdict.elapsedMs,
+			message: `Environment: ${environment.message}. ${environment.detail}\nThis test failed while Studio was stalled, so its failure may only be a symptom:\n${verdict.message ?? 'Test failed'}`,
+		};
+	}
+	if (verdict.status === 'errored' && (verdict.message === outcome.unfinishedMessage || verdict.message === outcome.error)) {
+		return { status: 'errored', environment: true, message: `Environment: ${environment.message}. This test was not run. ${environment.detail}` };
+	}
+	return undefined;
+}
+
+/** `environmentVerdict` applied to an already-resolved entry. */
+export function withEnvironment<T extends TestIdentity & Verdict>(entry: T, outcome: RunOutcome): T {
+	const replaced = environmentVerdict(entry, entry, outcome);
+	return replaced ? { ...entry, ...replaced, streamed: false } : entry;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +380,12 @@ export interface RunSummary {
 	slowLeftOut?: number;
 	/** Timing and worker details of a parallel Lune run. */
 	lune?: RunTimingSummary;
+	/**
+	 * Studio itself stopped working during (or before) the run: what was found,
+	 * and how many tests were not judged because of it (their entries carry
+	 * `environment: true`).
+	 */
+	environment?: { message: string; detail: string; tests: number };
 }
 
 /** Marker prefixing the JSON summary line the extension streams back to the CLI at the end of a `/run`. */
@@ -348,8 +399,12 @@ export function countVerdicts(tests: readonly Verdict[]): Record<VerdictStatus, 
 	return counts;
 }
 
-export function buildSummary(via: RunVia, tests: TestResultEntry[], cancelled: boolean, error?: string): RunSummary {
-	return { via, cancelled, tests, counts: countVerdicts(tests), error };
+export function buildSummary(via: RunVia, tests: TestResultEntry[], cancelled: boolean, error?: string, environment?: EnvironmentProblem): RunSummary {
+	const summary: RunSummary = { via, cancelled, tests, counts: countVerdicts(tests), error };
+	if (environment) {
+		summary.environment = { message: environment.message, detail: environment.detail, tests: tests.filter((test) => test.environment).length };
+	}
+	return summary;
 }
 
 /** Whether the run should count as a failure (non-zero exit) for a caller that only wants a yes/no. */
@@ -370,7 +425,7 @@ export function formatTestLines(test: TestIdentity & Verdict, workspaceRoot: str
 	const icon: Record<VerdictStatus, string> = { passed: 'PASS', failed: 'FAIL', skipped: 'SKIP', errored: 'ERR ' };
 	const label = test.displayName ?? test.methodName;
 	const elapsed = test.elapsedMs !== undefined ? ` (${test.elapsedMs} ms)` : '';
-	const lines = [`${icon[test.status]}  ${relativeFile(test.file, workspaceRoot)} > ${test.className} > ${label}${elapsed}`];
+	const lines = [`${test.environment ? 'ENV ' : icon[test.status]}  ${relativeFile(test.file, workspaceRoot)} > ${test.className} > ${label}${elapsed}`];
 	if (test.message && test.status !== 'passed') {
 		for (const messageLine of test.message.split(/\r?\n/)) {
 			lines.push(`        ${messageLine}`);
@@ -389,6 +444,9 @@ export function formatSummary(summary: RunSummary, workspaceRoot: string): strin
 	const target = summary.via === 'studio' ? 'Roblox Studio' : 'Lune';
 	if (summary.error) {
 		lines.push(`[lunit] run via ${target} did not complete: ${summary.error}`);
+		if (summary.environment) {
+			lines.push('[lunit] Verdict: environment. No test was judged; this says nothing about the tests.');
+		}
 		return lines.join('\n');
 	}
 	if (summary.cancelled) {
@@ -415,11 +473,15 @@ export function formatSummary(summary: RunSummary, workspaceRoot: string): strin
 	if (skipped > 0) {
 		parts.push(`${skipped} skipped`);
 	}
+	const environment = summary.environment;
 	if (errored > 0) {
-		parts.push(`${errored} errored`);
+		parts.push(`${errored} errored${environment && environment.tests > 0 ? ` (${environment.tests} environment)` : ''}`);
 	}
 	lines.push('');
 	lines.push(`[lunit] ${summary.tests.length} tests via ${target}: ${parts.join(', ')}.`);
+	if (environment) {
+		lines.push(`[lunit] Verdict: environment. ${environment.message}. ${environment.tests} test(s) were not judged (ENV lines); their result says nothing about the tests. ${environment.detail}`);
+	}
 	if (summary.lune) {
 		const { blocks, workers, wallSeconds, longest } = summary.lune;
 		const longestText = longest ? `; longest block ${longest.seconds.toFixed(1)} s (${longest.label})` : '';

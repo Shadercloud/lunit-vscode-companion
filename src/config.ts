@@ -117,8 +117,14 @@ export interface LunitConfig {
 		};
 		/** Live-sync: log memory every this many tests; 0 never. */
 		memoryLogEveryTests: number;
-		/** Live-sync: split a run into Studio jobs of about this many tests each; 0 runs one job. */
-		chunkSize: number;
+		/**
+		 * Live-sync: split a run into Studio jobs of about this many tests each; 0
+		 * runs one job. "auto" (the default) splits a run of more than
+		 * AUTO_CHUNK_TESTS tests (studioRunner.ts) into jobs of about that many.
+		 */
+		chunkSize: number | 'auto';
+		/** Live-sync: check that Studio still runs tweens and layout before each job, and after a failing one. */
+		healthCheck: boolean;
 		liveSync: {
 			enabled: boolean;
 			port: number;
@@ -148,6 +154,11 @@ function normalizeTagList(value: unknown): string[] {
 		return [];
 	}
 	return value.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter((tag) => tag.length > 0);
+}
+
+/** `lunit.studio.chunkSize`: a whole number of tests (0: one job), or "auto" for anything else. */
+export function chunkSizeSetting(value: unknown): number | 'auto' {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 'auto';
 }
 
 /** A whole number of at least 0; anything else is 0 (off). */
@@ -241,7 +252,8 @@ export function buildConfig(root: string, storageDir: string, get: SettingReader
 				failOnLeak: get<boolean>('studio.reclaim.failOnLeak', false) === true,
 			},
 			memoryLogEveryTests: nonNegativeInteger(get<unknown>('studio.memoryLogEveryTests', 500)),
-			chunkSize: nonNegativeInteger(get<unknown>('studio.chunkSize', 0)),
+			chunkSize: chunkSizeSetting(get<unknown>('studio.chunkSize', 'auto')),
+			healthCheck: get<boolean>('studio.healthCheck', true) !== false,
 			liveSync: {
 				enabled: get<boolean>('studio.liveSync.enabled', true),
 				port: get<number>('studio.liveSync.port', DEFAULT_LIVE_SYNC_PORT),

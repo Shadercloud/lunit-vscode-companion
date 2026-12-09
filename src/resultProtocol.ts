@@ -32,12 +32,27 @@ export const LIVE_RESULT_MARKER = '@@LUNIT_LIVE@@';
 export const STALE_MARKER = '@@LUNIT_STALE@@';
 
 /**
+ * Live-sync only: the Studio health check a job ran before or after its tests
+ * (luauStudioHealthTemplate.ts).
+ * `@@LUNIT_HEALTH@@<before|after>\t<ok|stalled>\t<b64 message>\t<b64 detail>`.
+ */
+export const HEALTH_MARKER = '@@LUNIT_HEALTH@@';
+
+/**
+ * Live-sync only: threads that shared libraries (modules under node_modules or
+ * rbxts_include) started and that outlived a test. Not leaks; counted once per
+ * job so the run can say so on one line.
+ * `@@LUNIT_LIBRARY_THREADS@@<threads>\t<cancelled with their module>\t<b64 creator names, one per line>`.
+ */
+export const LIBRARY_THREADS_MARKER = '@@LUNIT_LIBRARY_THREADS@@';
+
+/**
  * Lines meant for machines, not people: the per-test result lines here, and
  * the module listing / block summary lines of a parallel Lune run
  * (luneBlockProtocol.ts). Written out literally rather than imported so this
  * module stays free of a dependency cycle.
  */
-const HIDDEN_LINE = /@@LUNIT_(RESULT|MODULES|BLOCK|START|LIVE)@@/;
+const HIDDEN_LINE = /@@LUNIT_(RESULT|MODULES|BLOCK|START|LIVE|HEALTH|LIBRARY_THREADS)@@/;
 
 /**
  * Wraps a "display this line" sink so `@@LUNIT_RESULT@@...` protocol lines
@@ -217,4 +232,74 @@ export function aggregateForLabel(
 		elapsedMs,
 		matchCount: matches.length,
 	};
+}
+
+/** One Studio health check, as a live-sync job reported it. */
+export interface HealthCheck {
+	phase: 'before' | 'after';
+	status: 'ok' | 'stalled';
+	/** What to tell the user when stalled ("Studio's tweens have stalled; restart Studio and rerun"). */
+	message: string;
+	/** What the check measured. */
+	detail: string;
+}
+
+export function parseHealthLines(output: string): HealthCheck[] {
+	const checks: HealthCheck[] = [];
+	for (const line of output.split(/\r?\n/)) {
+		const idx = line.indexOf(HEALTH_MARKER);
+		if (idx === -1) {
+			continue;
+		}
+		const [phase, status, messageB64, detailB64] = line.slice(idx + HEALTH_MARKER.length).split('\t');
+		if ((phase !== 'before' && phase !== 'after') || (status !== 'ok' && status !== 'stalled')) {
+			continue;
+		}
+		checks.push({ phase, status, message: decodeBase64(messageB64 ?? ''), detail: decodeBase64((detailB64 ?? '').trimEnd()) });
+	}
+	return checks;
+}
+
+/** Threads shared libraries started that outlived a test, summed over the jobs in `output`. */
+export interface LibraryThreads {
+	threads: number;
+	/** How many of them were cancelled when their module left the require cache. */
+	cancelled: number;
+	/** The modules that started them. */
+	creators: string[];
+}
+
+export function parseLibraryThreadLines(output: string): LibraryThreads {
+	const total: LibraryThreads = { threads: 0, cancelled: 0, creators: [] };
+	for (const line of output.split(/\r?\n/)) {
+		const idx = line.indexOf(LIBRARY_THREADS_MARKER);
+		if (idx === -1) {
+			continue;
+		}
+		const [threads, cancelled, namesB64] = line.slice(idx + LIBRARY_THREADS_MARKER.length).split('\t');
+		total.threads += Number(threads) || 0;
+		total.cancelled += Number(cancelled) || 0;
+		for (const name of decodeBase64((namesB64 ?? '').trimEnd()).split('\n')) {
+			if (name !== '' && !total.creators.includes(name)) {
+				total.creators.push(name);
+			}
+		}
+	}
+	return total;
+}
+
+/**
+ * A run stopped, or partly not judged, because Studio itself was not working
+ * (see HealthCheck), not because of the tests.
+ */
+export interface EnvironmentProblem {
+	/** "Studio's tweens have stalled; restart Studio and rerun". */
+	message: string;
+	/** What the health check measured, and when the stall began. */
+	detail: string;
+	/**
+	 * Tests that failed in the job during which Studio stalled: their failures
+	 * may only be symptoms, so they are reported as environment errors.
+	 */
+	suspects: { className: string; label: string }[];
 }

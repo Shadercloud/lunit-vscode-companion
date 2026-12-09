@@ -59,6 +59,7 @@ import {
 	TestIdentity,
 	TestResultEntry,
 	Verdict,
+	withEnvironment,
 } from './runReport';
 import { isRobloxStudioRunning } from './studioProcess';
 import { chooseStudio, describeStudios, modulesForFiles, readLatestBuildStamp, StudioInfo, workspaceKeyFor } from './studioRouting';
@@ -80,8 +81,8 @@ interface CliArgs {
 	studioPlace?: string;
 	/** --list-studios: show the connected Studio windows and where a run would go, then exit. */
 	listStudios: boolean;
-	/** --chunk-size: split a live-sync Studio run into jobs of about this many tests (0: one job). */
-	chunkSize?: number;
+	/** --chunk-size: split a live-sync Studio run into jobs of about this many tests (0: one job; auto: decide from the run's size). */
+	chunkSize?: number | 'auto';
 	help: boolean;
 	filters: string[];
 }
@@ -100,7 +101,8 @@ Options:
                     listing the windows, when that is not clear.
   --chunk-size <n>  Studio only: split a live-sync run into Studio jobs of about n tests each (whole
                     test modules), one after another, merged into one report. 0 runs one job.
-                    Overrides lunit.studio.chunkSize. For very long runs that exhaust Studio.
+                    Overrides lunit.studio.chunkSize, which by default ("auto") already splits a
+                    run of more than 2000 tests into jobs of about 2000.
   --list-studios    List the Studio windows connected to this workspace's VS Code window (place,
                     PlaceId, test modules, Rojo state) and the one a run would use; runs nothing.
   --lune            Run headlessly with Lune -- same as "Run with Lune". Leaves out tests
@@ -126,7 +128,13 @@ ANY filter matches it. No filters runs every test eligible for the chosen profil
 
 A live-sync run never hangs for good: each test module gets lunit.studio.liveSync.loadTimeoutSeconds
 (default 10) to load, and the whole run lunit.studio.liveSync.timeoutSeconds; a module that times out
-is reported as errored and the rest still run.
+is reported as errored and the rest still run. lunit.studio.liveSync.timeoutSeconds bounds each
+job of a chunked run, not the run.
+
+Before each job a live-sync run checks that Studio still runs tweens and layout passes (after a
+long session it can stop). If not, the run stops with "Studio's tweens have stalled; restart Studio
+and rerun": the tests it could not judge are printed as ENV, not FAIL, and the summary's verdict
+is "environment". Restart Studio; do not debug those tests. lunit.studio.healthCheck turns it off.
 
 Exit code: 0 all passed/skipped, 1 any failed/errored, 2 could not run, 130 cancelled.
 With --cancel: 0 when a window was reached, 2 when none was found.`;
@@ -187,10 +195,10 @@ function parseArgs(argv: string[]): CliArgs {
 			}
 			case '--chunk-size': {
 				const value = takeValue();
-				if (!/^\d+$/.test(value)) {
-					throw new Error('--chunk-size must be a whole number of tests (0 runs one job)');
+				if (value !== 'auto' && !/^\d+$/.test(value)) {
+					throw new Error('--chunk-size must be a whole number of tests (0 runs one job) or "auto"');
 				}
-				args.chunkSize = Number(value);
+				args.chunkSize = value === 'auto' ? 'auto' : Number(value);
 				break;
 			}
 			case '--list-studios':
@@ -827,10 +835,12 @@ async function runStandalone(
 		return withSlowCount(buildSummary(args.via, settle([], () => ({ status: 'skipped' })), true));
 	}
 	const records = parseResultLines(outcome.output);
-	const results: TestResultEntry[] = settle(records, (leaf) => resolveVerdict(leaf, records, outcome));
+	// Studio stalled (the live-sync health check): the tests it could not judge
+	// get the environment verdict, also when they streamed a failure before.
+	const results: TestResultEntry[] = settle(records, (leaf) => resolveVerdict(leaf, records, outcome)).map((entry) => withEnvironment(entry, outcome));
 	// A run that could not start at all (no place to build, say) is exit code
 	// 2, the same as any other reason the run could not be performed.
-	return withSlowCount(buildSummary(args.via, results, false, records.length === 0 ? outcome.error : undefined));
+	return withSlowCount(buildSummary(args.via, results, false, records.length === 0 ? outcome.error : undefined, outcome.environment));
 }
 
 function identityOnly(leaf: DiscoveredLeaf): TestIdentity {

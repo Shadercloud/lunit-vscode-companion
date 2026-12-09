@@ -311,8 +311,9 @@ up as it goes:
   cancelled only when the test module's own code created it. A thread a library created on the test's behalf,
   such as the scheduler `@rbxts/react-roblox` starts on the first mount, keeps running, so later tests still
   render. It is cancelled when its module leaves the require cache with the test module that loaded it, and
-  never when the module is shared. Threads React's scheduler (`@rbxts-js/scheduler`) creates are expected to
-  stay alive and are not reported. The check runs after `afterEach` (Lunit reports a test's end before running
+  never when the module is shared. Threads a shared library starts (a module under `node_modules` or
+  `rbxts_include`, such as React's scheduler or `@rbxts/ripple`) are not a test's leak: they get no LEAK line,
+  and the run ends with one line counting them and naming the modules. The check runs after `afterEach` (Lunit reports a test's end before running
   it), so whatever a test cleans up in `@AfterEach` is not a leak. `report` cancels nothing; `off` stops tracking threads. Module, render-step
   and instance reclaim are unaffected by this setting.
 - **Render steps.** Render steps a test bound through RunService as `@rbxts/services` hands it out, and never
@@ -327,17 +328,42 @@ up as it goes:
 
 Each test that left something behind gets one line naming it and what was left, for example
 `[lunit] LEAK InventoryTests > dropsItem: 1 thread(s) still alive, cancelled (at Inventory.test:42)`, and the
-run ends with a count. A thread another module started reads `left running (started by <module>, not this
-test's code; at ...)`. **`lunit.studio.reclaim.failOnLeak`** fails such a test instead, but not for a thread
+run ends with a count. A thread another module of your project started reads `left running (started by
+<module>, not this test's code; at ...)`. **`lunit.studio.reclaim.failOnLeak`** fails such a test instead, but not for a thread
 another module started. Memory is logged every
 **`lunit.studio.memoryLogEveryTests`** tests (default 500), and after any test module where the Lua heap grew by
 25 MB or more, so you can see where it climbs.
 
-For runs too big for one session anyway, **`lunit.studio.chunkSize`** (or `--chunk-size N` on the command line)
-splits the run into several Studio jobs of about that many tests (whole test modules), one after another in the
+Runs too big for one session are split into several Studio jobs (whole test modules), one after another in the
 same window. Each job takes a fresh snapshot of the place's scripts, and Studio gets a pause to collect garbage
-in between. The results merge into one report. A chunked run runs the test modules VS Code discovered in the
-workspace; `lunit.studio.liveSync.timeoutSeconds` applies to each chunk.
+in between. The results merge into one report. **`lunit.studio.chunkSize`** is `auto` by default: a run of more
+than 2000 tests becomes jobs of about 2000. A number sets the job size, `0` runs one job, and `--chunk-size N`
+on the command line overrides the setting for one run. A chunked run runs the test modules VS Code discovered in
+the workspace. `lunit.studio.liveSync.timeoutSeconds` bounds each job, not the run, so a large suite needs no
+flag to finish.
+
+#### When Studio itself stops working: the health check
+
+Late in a long session Studio can stop running tweens and layout passes while still running frames. Every
+tween- or layout-driven test then fails, alone and with reclaim off, and passes again after a restart. Such
+failures look like real bugs. With **`lunit.studio.healthCheck`** (default on), each live-sync job first checks
+that a 0.1 s TweenService tween finishes and that one layout pass updates a property, within 2 s. A Studio that
+fails runs no tests, and the run stops:
+
+```
+[lunit] ERROR: Studio's tweens have stalled; restart Studio and rerun. Health check before the tests: a 0.1 s tween had not finished after 2.00 s (its value reached 0 of 1); ...
+```
+
+The check runs again after a job in which a test failed, and after every job of a chunked run. If Studio passed
+before a job and fails after it, the stall began during that job. Its failed tests are then reported as errors
+with an environment verdict (`ENV` lines), with their own failure kept as a possible symptom, and the tests of
+the jobs never run are `ENV` too. The summary ends with `Verdict: environment` and how many tests were not
+judged. Passes, and failures from jobs before the stall, keep their verdicts. A Studio already stalled when the
+run begins makes the run exit with code 2. Restart Studio and rerun; do not debug `ENV` tests.
+
+When Studio ran frames without rendering any during the check, the message says so: a minimized window or a
+hidden 3D view is then more likely than a broken session. In a chunked run each job also logs its health before
+and after and what it reclaimed, so the output shows in which job a stall began.
 
 ### Choosing Lune vs. Studio per test
 
@@ -364,8 +390,8 @@ Studio yields a frame between test classes at least every 50 ms, so a long run d
 **A live-sync run never hangs for good.** Each test module gets `lunit.studio.liveSync.loadTimeoutSeconds`
 (default 10) to load. A module still loading after that (typically one waiting with `WaitForChild` for a
 child that isn't there) is cancelled, its tests are reported as errored with the module and child it was
-waiting on, and the rest of the run goes ahead. `lunit.studio.liveSync.timeoutSeconds` bounds the whole
-run: no module starts after it, and a test class still running then is cancelled. A selected run loads
+waiting on, and the rest of the run goes ahead. `lunit.studio.liveSync.timeoutSeconds` bounds each Studio
+job (the whole run, unless it is split into jobs): no module starts after it, and a test class still running then is cancelled. A selected run loads
 only the test modules that hold the selected tests. If a run does go wrong, **Stop** in the Testing view,
 **Lunit: Cancel and Release the Roblox Studio Live-Sync Run** or `lunit-cli --cancel` frees it at once,
 and closing or restarting Studio frees it within seconds. You never need to reload VS Code or restart
@@ -542,7 +568,11 @@ installed version, so the path stays stable across extension updates. Options:
   test (`file`, `className`, `methodName`, `displayName`, `status`, `message`, `elapsedMs`) plus `counts`.
 - Exit code 0 = every test passed or was skipped, 1 = at least one failed or errored, 2 = the run couldn't be
   performed at all (the reason is printed), 130 = cancelled with Ctrl+C.
-- `--chunk-size N` (Studio) splits a long live-sync run into Studio jobs of about N tests each, merged into one
+- `ENV` lines and `Verdict: environment` mean Studio itself had stopped running tweens or layout (see
+  [the health check](#when-studio-itself-stops-working-the-health-check)): restart Studio and rerun. With
+  `--json`, the summary has `environment` (`message`, `detail`, `tests`) and each such test `environment: true`.
+- `--chunk-size N` (Studio) sets the size of the Studio jobs a long live-sync run is split into (by default
+  about 2000 tests each, for runs larger than that; `0` runs one job), merged into one
   report; see [long live-sync runs](#long-live-sync-runs-reclaiming-what-tests-leave-behind).
 - `--studio-place <PlaceId|name>` runs in that Studio window when several are connected (overrides
   `lunit.studio.placeId`); `--list-studios` lists the connected windows and the one a run would use, and

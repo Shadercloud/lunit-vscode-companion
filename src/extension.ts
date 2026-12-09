@@ -21,6 +21,7 @@ import { isRojoServeRunning } from './rojoDetect';
 import {
 	BlockReport,
 	buildSummary,
+	environmentVerdict,
 	formatTestLines,
 	LuneRunReport,
 	matchesFilters,
@@ -808,7 +809,7 @@ interface ExecuteRunOptions {
 	/** Studio only: the command line's `--studio-place`, the Studio window to run in. */
 	studioPlace?: string;
 	/** Studio only: the command line's `--chunk-size`. */
-	chunkSize?: number;
+	chunkSize?: number | 'auto';
 }
 
 async function executeRun(
@@ -1054,11 +1055,25 @@ async function executeRun(
 	}
 
 	const records = parseResultLines(outcome.output);
-	const results = settle(records, (identity) => resolveVerdict(identity, records, outcome));
+	const settled = settle(records, (identity) => resolveVerdict(identity, records, outcome));
+	// Studio stalled (the live-sync health check): the tests it could not judge
+	// are errored with the environment verdict, also when they streamed a
+	// failure before, so nobody debugs a symptom.
+	const results = settled.map((entry, index) => {
+		const replaced = index < known.length ? environmentVerdict(known[index].identity, entry, outcome) : undefined;
+		if (!replaced) {
+			return entry;
+		}
+		applyVerdict(run, known[index].leaf, known[index].identity, replaced);
+		return { ...entry, ...replaced, streamed: false };
+	});
+	if (outcome.environment) {
+		vscode.window.showWarningMessage(`Lunit: ${outcome.environment.message}. Tests it could not judge are marked as errors, not failures.`);
+	}
 	endRun();
 	// A run that could not be performed at all (no window to run in, a stale
 	// build) says why, as the standalone command line does.
-	return withSlowCount(buildSummary(via, [...results, ...leftOutResults], false, records.length === 0 ? outcome.error : undefined));
+	return withSlowCount(buildSummary(via, [...results, ...leftOutResults], false, records.length === 0 ? outcome.error : undefined, outcome.environment));
 }
 
 function testKey(test: TestRef): string {

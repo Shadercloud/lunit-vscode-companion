@@ -1,6 +1,7 @@
 import { buildLuauEmitHelpers } from './luauEmitHelpers';
 import { buildLuauTestFilterHelpers, luauString, SlowTestFilter, TestSelection } from './luauTestFilterTemplate';
-import { LIVE_RESULT_MARKER, LIVE_START_MARKER } from './resultProtocol';
+import { buildLuauStudioHealthHelpers } from './luauStudioHealthTemplate';
+import { HEALTH_MARKER, LIBRARY_THREADS_MARKER, LIVE_RESULT_MARKER, LIVE_START_MARKER } from './resultProtocol';
 
 export interface LiveSyncJobOptions {
 	/** Narrows the run to an explicit Test Explorer request; undefined runs everything. */
@@ -30,6 +31,15 @@ export interface LiveSyncJobOptions {
 	reclaim?: ReclaimOptions;
 	/** Log Studio and Lua heap memory every this many tests (and where it climbs between modules); 0 or undefined: never. */
 	memoryLogEveryTests?: number;
+	/**
+	 * The Studio health check (luauStudioHealthTemplate.ts): a 0.1 s tween must
+	 * finish and a layout pass must run. Always before the tests; a job that
+	 * finds Studio stalled runs none. "failures": again after the tests when
+	 * one failed. "always": again after the tests whatever happened, with a line
+	 * for each check and for what the job reclaimed (the jobs of a chunked run).
+	 * Undefined: never.
+	 */
+	healthCheck?: 'failures' | 'always';
 }
 
 /** See docs/live-sync.md, "Reclaiming what tests leave behind". */
@@ -105,6 +115,7 @@ local FAIL_ON_LEAK = ${options.reclaim?.failOnLeak ? 'true' : 'false'}
 local MEMORY_LOG_EVERY = ${Math.max(0, Math.floor(options.memoryLogEveryTests ?? 0))}
 -- Between memory lines, a module boundary where the Lua heap grew this much gets one too.
 local MEMORY_CLIMB_MB = 25
+local HEALTH_CHECK = ${luauString(options.healthCheck ?? 'off')}
 local started = os.clock()
 local root = Instance.new("Folder")
 root.Name = "LunitRun"
@@ -153,10 +164,41 @@ local reportedThreads = setmetatable({}, { __mode = "k" })
 -- task/coroutine shims. A test that times out takes its threads with it, and
 -- a bridge error in one of them fails that test.
 local threadGuard = setmetatable({}, { __mode = "k" })
+-- A failed test or an ERROR line: the health check runs again after the tests.
+local sawFailure = false
 local function log(message)
+	if message:sub(1, 6) == "ERROR:" then sawFailure = true end
 	local line = "[lunit] " .. message
 	print(line)
 	table.insert(LUNIT_OUTPUT_BUFFER, line)
+end
+${buildLuauStudioHealthHelpers()}
+-- Studio can stop running tweens and layout passes late in a long session
+-- while still running frames. Every tween- or layout-driven test then fails,
+-- and looks like a real bug. So the job checks first, and runs nothing in a
+-- Studio that fails the check. (owner.getService: a seam for the checks under Lune.)
+local LUNIT_HEALTH_MARKER = "${HEALTH_MARKER}"
+local function checkHealth(phase)
+	local ran, health = pcall(lunitStudioHealth, function(name)
+		if type(owner.getService) == "function" then return owner.getService(name) end
+		return game:GetService(name)
+	end)
+	if not ran or type(health) ~= "table" or health.status == "unavailable" then return true end
+	table.insert(LUNIT_OUTPUT_BUFFER, LUNIT_HEALTH_MARKER .. table.concat({
+		phase, health.status, lunitB64Encode(health.message or ""), lunitB64Encode(health.detail or ""),
+	}, "\\t"))
+	if health.status == "stalled" then
+		log("ERROR: " .. health.message .. ". Health check " .. phase .. " the tests: " .. health.detail
+			.. ". (lunit.studio.healthCheck)")
+		return false
+	end
+	if HEALTH_CHECK == "always" then log("Studio health " .. phase .. " the tests: ok (" .. health.detail .. ")") end
+	return true
+end
+if HEALTH_CHECK ~= "off" and not checkHealth("before") then
+	root:Destroy()
+	owner.root = nil
+	return table.concat(LUNIT_OUTPUT_BUFFER, "\\n")
 end
 -- A snapshot instance's path as the place names it (without "LunitRun.").
 local function displayName(instance)
@@ -691,26 +733,52 @@ local function sweepInstances(before, leaks)
 		end
 	end
 end
--- Threads a package creates that are meant to outlive a test, so they are
--- neither reported nor cancelled after a test: React's scheduler
--- (@rbxts-js/scheduler) re-arms itself with task.delay/defer on every frame
--- of work. They still go when their module leaves the require cache.
-local EXPECTED_THREAD_PACKAGES = { ["@rbxts-js"] = { scheduler = true } }
-local expectedCreators = setmetatable({}, { __mode = "k" })
-local function expectedCreator(module)
-	if not module then return false end
-	local known = expectedCreators[module]
+-- Threads a shared library starts (a module under node_modules or
+-- rbxts_include, outside the test module's own package) are not the test's
+-- leak: React's scheduler (@rbxts-js, which Rojo names Scheduler) re-arms
+-- itself on every frame of work, ripple spawns its own. They get no LEAK
+-- line and are not counted as leaks; the job counts them once, for one line
+-- at the end of the run. They still go when their module leaves the cache.
+local LIBRARY_ROOTS = { node_modules = true, rbxts_include = true }
+local packages = setmetatable({}, { __mode = "k" })
+-- The package folder a module belongs to (node_modules.<name> or
+-- node_modules.@scope.<name>, or rbxts_include itself); false for project code.
+local function packageOf(module)
+	local known = packages[module]
 	if known ~= nil then return known end
-	local found, ancestor = false, module
+	local found, child, ancestor = false, module, module.Parent
+	local below = nil
 	while ancestor ~= nil and ancestor ~= root do
-		local parent = ancestor.Parent
-		local packages = parent and EXPECTED_THREAD_PACKAGES[parent.Name]
-		if packages and packages[ancestor.Name] then found = true break end
-		ancestor = parent
+		if ancestor.Name == "node_modules" then
+			-- child is the package, or its @scope folder (then the package is below it).
+			found = (child.Name:sub(1, 1) == "@" and below ~= nil) and below or child
+			break
+		end
+		if LIBRARY_ROOTS[ancestor.Name] then found = ancestor break end
+		below, child, ancestor = child, ancestor, ancestor.Parent
 	end
-	expectedCreators[module] = found
+	packages[module] = found
 	return found
 end
+local function libraryModule(module, testModule)
+	if not module then return false end
+	local owning = packageOf(module)
+	return owning ~= false and (testModule == nil or owning ~= packageOf(testModule))
+end
+local libraryThreads = { threads = 0, cancelled = 0, creators = {}, names = {} }
+local libraryCounted = setmetatable({}, { __mode = "k" })
+local function noteLibraryThread(thread, creator)
+	if libraryCounted[thread] then return end
+	libraryCounted[thread] = true
+	libraryThreads.threads += 1
+	local name = displayName(creator)
+	if not libraryThreads.creators[name] then
+		libraryThreads.creators[name] = true
+		if #libraryThreads.names < 5 then table.insert(libraryThreads.names, name) end
+	end
+end
+-- What the job reclaimed, for the line a chunked run prints after each job.
+local reclaimStats = { testThreads = 0, moduleThreads = 0, keptThreads = 0, evicted = 0 }
 local function creatorNames(creators)
 	local names = {}
 	for module in creators do
@@ -730,8 +798,9 @@ local function sweepThreads(set, testModule, leaks, notes)
 		if thread ~= coroutine.running() and coroutine.status(thread) ~= "dead" then
 			local creator = threadCreator[thread]
 			reportedThreads[thread] = true
-			if expectedCreator(creator) then
-				-- Meant to keep running (EXPECTED_THREAD_PACKAGES): not a leak.
+			if libraryModule(creator, testModule) then
+				-- A shared library's own thread: not this test's leak.
+				noteLibraryThread(thread, creator)
 			elseif THREAD_POLICY == "on" and creator ~= nil and creator == testModule then
 				cancelled += 1
 				if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
@@ -744,6 +813,8 @@ local function sweepThreads(set, testModule, leaks, notes)
 		end
 	end
 	table.clear(set)
+	reclaimStats.testThreads += cancelled
+	reclaimStats.keptThreads += kept
 	if cancelled > 0 then
 		leakTotals.threads += cancelled
 		table.insert(leaks, cancelled .. " thread(s) still alive, cancelled (at " .. table.concat(where, "; ") .. ")")
@@ -761,14 +832,18 @@ end
 -- At a test module's end (THREAD_POLICY "on"): cancel every alive thread
 -- that the module, or a module leaving the require cache with it, started.
 -- Nothing can reach those modules again, so nothing needs their threads.
-local function cancelModuleThreads(creators, leaks)
+local function cancelModuleThreads(creators, testModule, leaks)
 	if THREAD_POLICY ~= "on" then return end
 	local count, fresh, where, by = 0, 0, {}, {}
 	for thread in threads do
 		local creator = threadCreator[thread]
 		if creator and creators[creator] and thread ~= coroutine.running() and thread ~= watchdogThread
 			and coroutine.status(thread) ~= "dead" then
-			if not expectedCreator(creator) then
+			reclaimStats.moduleThreads += 1
+			if libraryModule(creator, testModule) then
+				noteLibraryThread(thread, creator)
+				libraryThreads.cancelled += 1
+			else
 				count += 1
 				if not reportedThreads[thread] then fresh += 1 end
 				if #where < 2 then table.insert(where, yieldedAt(debug.traceback(thread))) end
@@ -899,6 +974,7 @@ local function evictableModules(record)
 end
 local function evictModules(evictable)
 	for module in evictable do
+		if cache[module] ~= nil then reclaimStats.evicted += 1 end
 		cache[module] = nil
 		importedBy[module] = nil
 	end
@@ -916,7 +992,7 @@ local function finishModule(record, original)
 	-- Without module reclaim nothing leaves the cache: only the test module's
 	-- own threads go.
 	local evictable = RECLAIM_MODULES and evictableModules(record) or { [record.module] = true }
-	cancelModuleThreads(evictable, leaks)
+	cancelModuleThreads(evictable, record.module, leaks)
 	if #leaks > 0 then
 		leakTotals.modules += 1
 		log("LEAK " .. displayName(original) .. " (module load, BeforeAll or AfterAll): " .. table.concat(leaks, "; "))
@@ -963,6 +1039,7 @@ local function testHooks(className, testModule)
 			testResult.errorMessage = "left something behind (lunit.studio.reclaim.failOnLeak): " .. table.concat(leaks, "; ")
 		end
 		testsRun += 1
+		if type(testResult) == "table" and not testResult.passed and not testResult.skipped then sawFailure = true end
 		if MEMORY_LOG_EVERY > 0 and testsRun % MEMORY_LOG_EVERY == 0 then
 			memoryLine("after " .. testsRun .. " test(s), in " .. className)
 		end
@@ -1304,6 +1381,17 @@ if leakTotals.tests + leakTotals.modules > 0 then
 		leakTotals.tests, leakTotals.modules, leakTotals.threads, leakTotals.renderSteps, leakTotals.instances))
 end
 if MEMORY_LOG_EVERY > 0 and testsRun >= MEMORY_LOG_EVERY then memoryLine("at the end of the run (" .. testsRun .. " tests)") end
+if libraryThreads.threads > 0 then
+	table.insert(LUNIT_OUTPUT_BUFFER, "${LIBRARY_THREADS_MARKER}" .. table.concat({
+		tostring(libraryThreads.threads), tostring(libraryThreads.cancelled), lunitB64Encode(table.concat(libraryThreads.names, "\\n")),
+	}, "\\t"))
+end
+if HEALTH_CHECK == "always" and (RECLAIM_MODULES or LEAK_CHECKS) then
+	log(string.format("reclaimed in this job: %d thread(s) cancelled at a test's end and %d at a test module's end (%d of those started by shared libraries), %d left running; %d render step(s) unbound; %d leftover instance(s); %d module(s) dropped from the require cache.",
+		reclaimStats.testThreads, reclaimStats.moduleThreads, libraryThreads.cancelled, reclaimStats.keptThreads,
+		leakTotals.renderSteps, leakTotals.instances, reclaimStats.evicted))
+end
+if HEALTH_CHECK == "always" or (HEALTH_CHECK == "failures" and sawFailure) then checkHealth("after") end
 local cleanupStart = os.clock()
 -- Promise awaiters can resume this job synchronously inside _resolve. Yield
 -- out of that resume stack before closing the environment: the resolver still

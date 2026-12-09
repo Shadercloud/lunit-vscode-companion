@@ -2,7 +2,7 @@
   "name": "vscode-lunit-companion",
   "displayName": "Lunit Test Companion",
   "description": "Discover and run @rbxts/lunit tests from VS Code's Test Explorer.",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "publisher": "ShaderCloud",
   "author": "ShaderCloud",
   "license": "MIT",
@@ -273,10 +273,19 @@
           "markdownDescription": "Live-sync: log Studio's total memory (`Stats:GetTotalMemoryUsageMb()`) and the Lua heap every this many tests, after a test module where the heap grew by 25 MB or more, and at the end of a run that reached this many tests. `0` turns it off."
         },
         "lunit.studio.chunkSize": {
-          "type": "integer",
-          "default": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "default": "auto",
           "minimum": 0,
-          "markdownDescription": "Live-sync: split a run into several Studio jobs of about this many tests each (whole test modules, never split), one after another in the same Studio window, with a pause between them for Studio to collect garbage. Each job takes a fresh snapshot of the place's scripts. Results merge into one report. `0` runs everything as one job. The command line's `--chunk-size N` overrides it for one run."
+          "pattern": "^auto$",
+          "markdownDescription": "Live-sync: split a run into several Studio jobs of about this many tests each (whole test modules, never split), one after another in the same Studio window, with a pause between them for Studio to collect garbage. Each job takes a fresh snapshot of the place's scripts, and `lunit.studio.liveSync.timeoutSeconds` bounds each job, not the run. Results merge into one report. `auto` (the default) splits a run of more than 2000 tests into jobs of about 2000; a run that fits in one job is one job. `0` runs everything as one job. The command line's `--chunk-size N` overrides it for one run."
+        },
+        "lunit.studio.healthCheck": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Live-sync: before each Studio job, check that Studio still animates and lays out: a 0.1 s TweenService tween must finish and one layout pass must update a property, within 2 s. Late in a long session Studio can stop doing both while still running frames, and every tween- or layout-driven test then fails as if it were broken. A Studio that fails the check runs nothing: the run stops with `Studio's tweens have stalled; restart Studio and rerun`. The check runs again after a job with a failing test, and after every job of a chunked run; if Studio stalled during the job, that job's failed tests are reported as environment errors (`ENV`), not failures. Costs about 0.1 s per job."
         },
         "lunit.studio.quitAfterExecution": {
           "type": "boolean",
@@ -315,7 +324,7 @@
         "lunit.studio.liveSync.timeoutSeconds": {
           "type": "number",
           "default": 30,
-          "description": "Whole-run limit for a live-sync run in Studio. The job stops starting test modules, and cancels a test class still running, once this has passed; VS Code waits a little longer than this for its report."
+          "description": "Limit for one Studio job of a live-sync run: the whole run, or each job when the run is split (lunit.studio.chunkSize, which splits long runs by default). The job stops starting test modules, and cancels a test class still running, once this has passed; VS Code waits a little longer than this for its report."
         },
         "lunit.studio.liveSync.loadTimeoutSeconds": {
           "type": "number",

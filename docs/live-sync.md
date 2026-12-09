@@ -122,7 +122,8 @@ something is waiting:
   runs `afterEach` and goes on with the next test. A synchronous test that blocks
   Studio is the heartbeat's business instead (see "Studio gone, told apart from
   Studio busy" below), with the same limit.
-- `lunit.studio.liveSync.timeoutSeconds` is the whole-run watchdog. No test module
+- `lunit.studio.liveSync.timeoutSeconds` is each job's watchdog (the whole run's,
+  when the run is one job). No test module
   starts after it (`ERROR: stopped after …`), and a test class still running at
   that point is cancelled (`ERROR: test class … was still running at the … s
   live-sync timeout and was cancelled`). Results already reported are kept.
@@ -255,11 +256,19 @@ test settles at `onTestEnd`, as before reclaiming.
   leaving the require cache (the test module and the evictable set below,
   or just the test module when module reclaim is off) are cancelled, because
   nothing can reach those modules again. Threads a retained, shared module
-  created are never cancelled before the run ends. Threads created by
-  `@rbxts-js/scheduler` (React's scheduler, which re-arms itself with
-  `task.delay`/`task.defer` for every frame of work) are expected to stay
-  alive: they get no LEAK line and are not counted, though they still go
-  with their module when it leaves the cache. Under `report` nothing is
+  created are never cancelled before the run ends. Threads created by a
+  shared library are not a test's leak: a module under `node_modules` or
+  `rbxts_include` whose package folder (`node_modules.<name>`,
+  `node_modules.@scope.<name>`, or `rbxts_include` itself) is not the test
+  module's own, so a package project's own source is not a library. React's
+  scheduler re-arms itself with `task.delay`/`task.defer` for every frame of
+  work, and Rojo names its folder `Scheduler`, not `scheduler`, which is why
+  the 0.12.2 name match never applied in a real place. Such threads get no
+  LEAK line and are not counted as leaks, though they still go with their
+  module when it leaves the cache. The job counts them on one
+  `@@LUNIT_LIBRARY_THREADS@@` line (threads, how many were cancelled with
+  their module, up to five creators), and the runner prints one line for the
+  whole run from those. Under `report` nothing is
   cancelled. Under `off` threads are not tracked. `failOnLeak` ignores threads
   another module created. The LEAK line names where the first two were
   suspended.
@@ -308,7 +317,10 @@ every `memoryLogEveryTests` tests, after a module boundary where the heap grew
 
 **Chunks.** `lunit.studio.chunkSize` / `--chunk-size` (studioRunner.ts
 `planLiveSyncJobs`) splits the run's test modules, in order and never splitting
-one, into jobs of about that many tests. Each job is built with
+one, into jobs of about that many tests. `auto`, the default, is
+`AUTO_CHUNK_TESTS` (2000): a larger run is split, a smaller one is one job as
+before. The live-sync timeout is each job's deadline, so the run as a whole has
+none. Each job is built with
 `strictModules`, so it loads exactly its own modules (an unchunked selection
 still falls back to all modules when none matches). The jobs go one after
 another to the same window, with a 2 s pause between them. Each takes a fresh
@@ -316,6 +328,38 @@ snapshot of the place's scripts, so it starts from a clean require cache, and
 Studio can collect the previous job's garbage. Outputs are concatenated, so
 the results parse as one report. A release mid-chunk keeps every earlier
 chunk's results.
+
+**Health check** (`lunit.studio.healthCheck`, luauStudioHealthTemplate.ts).
+`lunitStudioHealth(getService)` plays a 0.1 s tween on a detached NumberValue and
+parents a ScreenGui holding a UIListLayout with one 40 px child to CoreGui, then
+polls with `task.wait()` until the value reached its goal and
+`AbsoluteContentSize.Y` is 40, for at most 2 s. It counts Heartbeat and
+RenderStepped frames meanwhile and reads `RunService:IsEdit()`/`IsRunning()` for
+the detail. Result: `ok`, `stalled` (the tween, or only the layout, did not get
+there), or `unavailable` (no TweenService, as under Lune: never a failure).
+Without CoreGui only the tween is judged. When no render frame fired but
+Heartbeat did, the message adds that the window may be minimized or the 3D
+view hidden.
+
+The job runs it before taking its snapshot. Stalled: it logs
+`ERROR: Studio's tweens have stalled; restart Studio and rerun. Health check
+before the tests: <detail>` and returns without running a test. It runs it again
+before cleanup when a test failed or an ERROR was logged (`healthCheck:
+"failures"`, a single job), or always (`"always"`, every job of a chunked run,
+which also logs both results and a `reclaimed in this job` line). Each check is a
+`@@LUNIT_HEALTH@@<before|after>\t<ok|stalled>\t<b64 message>\t<b64 detail>` line.
+
+The runner reads those lines after each job. On `stalled` it sends no further
+job and returns `outcome.environment`: the message, where the stall began
+(during a chunk when its before-check passed and its after-check failed, between
+two chunks when the earlier one's after-check passed), and the tests that
+failed in that job (`suspects`). `environmentVerdict` (runReport.ts) turns a
+suspect's failure, and every test that never ran, into `errored` with
+`environment: true`; cli.ts and extension.ts apply it after the usual
+settling, so it replaces a FAIL that was streamed. With no result at all the
+outcome is code 2 with `error` set. `owner.getService`, when the plugin's owner
+table has one, replaces `game:GetService` for the check: the seam
+tests/studioHealth.luau uses.
 
 ## Routing and build stamps (0.11.0)
 
