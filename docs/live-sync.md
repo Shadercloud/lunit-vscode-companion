@@ -320,7 +320,10 @@ every `memoryLogEveryTests` tests, after a module boundary where the heap grew
 one, into jobs of about that many tests. `auto`, the default, is
 `AUTO_CHUNK_TESTS` (2000): a larger run is split, a smaller one is one job as
 before. The live-sync timeout is each job's deadline, so the run as a whole has
-none. Each job is built with
+none. The extension reads settings through `explicitSettingReader` (config.ts):
+a default always comes from `buildConfig`, never from the manifest VS Code has
+registered, which after an update without a window reload can still be the
+previous version's (0.12.3 then read the size as the old `0`). Each job is built with
 `strictModules`, so it loads exactly its own modules (an unchunked selection
 still falls back to all modules when none matches). The jobs go one after
 another to the same window, with a 2 s pause between them. Each takes a fresh

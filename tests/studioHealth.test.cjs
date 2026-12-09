@@ -13,6 +13,7 @@ const { CancelSource } = require('../out/cancelSignal');
 const { buildConfig, chunkSizeSetting } = require('../out/config');
 const { runViaStudio, planLiveSyncJobs, liveSyncTiming, AUTO_CHUNK_TESTS } = require('../out/studioRunner');
 const { RESULT_MARKER, HEALTH_MARKER, LIBRARY_THREADS_MARKER, parseHealthLines, parseLibraryThreadLines, parseResultLines, createResultLineFilter } = require('../out/resultProtocol');
+const { buildTestSelection } = require('../out/luauTestFilterTemplate');
 const { buildSummary, environmentVerdict, withEnvironment, resolveVerdict, formatSummary, formatTestLines, summaryFailed } = require('../out/runReport');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -228,4 +229,81 @@ test('the command line accepts --chunk-size auto, and explains the environment v
  assert.match(bad.stderr, /--chunk-size must be a whole number of tests \(0 runs one job\) or "auto"/);
  const lune = spawnSync(process.execPath, [cli, '--lune', '--chunk-size', 'auto'], {encoding: 'utf8'});
  assert.match(lune.stderr, /--chunk-size splits a Roblox Studio run/);
+});
+
+// 0.12.3: the CLI handed an unfiltered run to the extension, which read
+// lunit.studio.chunkSize through VS Code. A window still holding the previous
+// version's registered default (0, "one job") then ran 17,536 tests as one job.
+test('a default comes from the code, not from a stale registered manifest; a value the user set still decides', () => {
+ const { explicitSettingReader } = require('../out/config');
+ // VS Code as 0.12.2 registered it: chunkSize defaults to 0, healthCheck is unknown.
+ const stale = {'studio.chunkSize': 0};
+ const vscode = user => ({
+  inspect: key => ({key: `lunit.${key}`, defaultValue: stale[key], ...(key in user ? {workspaceFolderValue: user[key]} : {})}),
+  get: (key, fallback) => (key in user ? user[key] : key in stale ? stale[key] : fallback),
+ });
+ const configFor = user => {
+  const cfg = vscode(user);
+  return buildConfig('.', '.', explicitSettingReader(cfg.inspect, cfg.get));
+ };
+ const many = [];
+ for (let module = 0; module < 700; module++) for (let i = 0; i < 25; i++) many.push(`src/m${module}.test.ts`);
+
+ const unset = configFor({});
+ assert.equal(unset.studio.chunkSize, 'auto');
+ assert.equal(unset.studio.healthCheck, true);
+ assert.equal(planLiveSyncJobs(unset.studio.chunkSize, many).length, 9, 'a long run is split');
+ // Set by the user, at any level: 0 is one job, a number is that size.
+ assert.equal(planLiveSyncJobs(configFor({'studio.chunkSize': 0}).studio.chunkSize, many).length, 1);
+ assert.equal(planLiveSyncJobs(configFor({'studio.chunkSize': 3000}).studio.chunkSize, many).length, 6);
+ assert.equal(configFor({'studio.liveSync.timeoutSeconds': 1800}).studio.liveSync.timeoutSeconds, 1800);
+ for (const level of ['globalValue', 'workspaceValue', 'workspaceFolderLanguageValue']) {
+  const read = explicitSettingReader(() => ({[level]: 5}), () => 5);
+  assert.equal(read('studio.chunkSize', 'auto'), 5, level);
+ }
+ assert.equal(explicitSettingReader(() => undefined, () => 5)('studio.chunkSize', 'auto'), 'auto');
+});
+
+test('every default in package.json is the default the code uses', () => {
+ const manifest = require('../package.json').contributes.configuration;
+ const properties = manifest.properties ?? Object.assign({}, ...manifest.map(section => section.properties));
+ const asked = new Map();
+ buildConfig('.', '.', (key, fallback) => { asked.set(`lunit.${key}`, fallback); return fallback; });
+ for (const [key, fallback] of asked) {
+  assert.ok(key in properties, `${key} is read by the code but not declared in package.json`);
+  assert.deepEqual(properties[key].default, fallback, `${key}: package.json and buildConfig disagree`);
+ }
+});
+
+test('an unfiltered run handed to the extension (a selection naming every test) is sent as several jobs', async t => {
+ liveSyncTiming.chunkPauseMs = 1;
+ t.after(() => { liveSyncTiming.chunkPauseMs = 2000; });
+ const {root, config} = workspace(t, {});
+ assert.equal(config.studio.chunkSize, 'auto');
+ const {bridge, codes, serve} = await bridgeFixture(t);
+ // As extension.ts calls it for a CLI run: the same files as selection and as the run's tests.
+ const run = [];
+ for (const name of ['a', 'b', 'c']) for (let i = 0; i < 1500; i++) run.push(path.join(root, 'src', `${name}.test.ts`));
+ let output = '';
+ const stop = serve(() => resultLine('A', 'one', 'passed'));
+ const outcome = await runViaStudio(config, new CancelSource().token, text => { output += text; }, bridge, buildTestSelection([{file: run[0], className: 'A', methodName: 'one'}]), undefined, run, undefined, {runFiles: run, allFiles: run});
+ await stop();
+ assert.equal(outcome.code, 0);
+ assert.equal(codes.length, 3, output);
+ assert.match(output, /\[lunit\] chunk 1\/3: 1 test module\(s\), 1500 test\(s\)/);
+ for (const code of codes) assert.ok(code.includes('local HEALTH_CHECK = "always"\n'));
+ assert.doesNotMatch(output, /as one Studio job/);
+});
+
+test('a long run that is one job because the size was set to 0 says so', async t => {
+ const {root, config} = workspace(t, {'studio.chunkSize': 0});
+ const {bridge, codes, serve} = await bridgeFixture(t);
+ const run = [];
+ for (let i = 0; i < 2001; i++) run.push(path.join(root, 'src', 'a.test.ts'));
+ let output = '';
+ const stop = serve(() => resultLine('A', 'one', 'passed'));
+ await runViaStudio(config, new CancelSource().token, text => { output += text; }, bridge, undefined, undefined, undefined, undefined, {runFiles: run});
+ await stop();
+ assert.equal(codes.length, 1);
+ assert.match(output, /\[lunit\] running 2001 tests as one Studio job: lunit\.studio\.chunkSize is 0\. lunit\.studio\.liveSync\.timeoutSeconds \(30 s\) bounds the whole run\./);
 });

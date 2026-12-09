@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.4
+
+### Fixed
+
+- **A long run started through VS Code is split into jobs again.** In 0.12.3 a plain `--studio` run handed to
+  the extension could still go to Studio as one job (17,536 tests ran as one 1,324 s job). The extension took
+  the default of `lunit.studio.chunkSize` from the manifest VS Code had registered. A window that picked up the
+  update without a full reload ("Restart Extensions") ran the new code against the 0.12.2 defaults, where the
+  size is `0` (one job). Every `lunit.*` default now comes from the extension's code, and a setting's
+  registered default is never read; a value you set, at any level, applies as before. **Reload the window**
+  (Developer: Reload Window) after installing an update, not only the extensions.
+- A run of more than 2000 tests that is one job because the size is `0` (the setting or `--chunk-size 0`)
+  now says so, with the timeout that bounds it.
+
 ## 0.12.3
 
 ### Added

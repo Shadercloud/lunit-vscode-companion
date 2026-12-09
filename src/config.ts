@@ -148,6 +148,34 @@ export const DEFAULT_LIVE_SYNC_PORT = 34873;
  */
 export type SettingReader = <T>(key: string, fallback: T) => T;
 
+/** What `WorkspaceConfiguration.inspect` says about one setting: the value set at each level, if any. */
+export type SettingInspection = Record<string, unknown> | undefined;
+
+const EXPLICIT_LEVELS = [
+	'globalValue', 'workspaceValue', 'workspaceFolderValue',
+	'globalLanguageValue', 'workspaceLanguageValue', 'workspaceFolderLanguageValue',
+];
+
+/**
+ * A SettingReader over VS Code's configuration that takes a setting's default
+ * from `buildConfig`, never from the extension manifest VS Code has
+ * registered. After an update without a full window reload ("Restart
+ * Extensions"), VS Code can run the new code against the previous version's
+ * registered defaults: 0.12.3 then read `lunit.studio.chunkSize` as the old
+ * default 0 ("one job") rather than "auto", and a long run was not split.
+ * A value the user set, at any level, is returned as VS Code resolves it.
+ */
+export function explicitSettingReader(
+	inspect: (key: string) => SettingInspection,
+	get: <T>(key: string, fallback: T) => T,
+): SettingReader {
+	return <T>(key: string, fallback: T): T => {
+		const found = inspect(key);
+		const explicit = found !== undefined && EXPLICIT_LEVELS.some((level) => found[level] !== undefined);
+		return explicit ? get(key, fallback) : fallback;
+	};
+}
+
 /** A hand-edited settings value as a clean tag list: strings only, trimmed, no blanks. */
 function normalizeTagList(value: unknown): string[] {
 	if (!Array.isArray(value)) {

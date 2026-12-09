@@ -517,7 +517,12 @@ async function runViaLiveSync(
 	}
 	const stampTimeoutSeconds = Math.max(1, config.studio.liveSync.syncTimeoutSeconds);
 
-	const jobs = planLiveSyncJobs(routing.chunkSize ?? config.studio.chunkSize, routing.runFiles, selectedModules);
+	const chunkSize = routing.chunkSize ?? config.studio.chunkSize;
+	const jobs = planLiveSyncJobs(chunkSize, routing.runFiles, selectedModules);
+	if (jobs.length === 1 && (routing.runFiles?.length ?? 0) > AUTO_CHUNK_TESTS) {
+		// Say why a long run is not split, so a run cut off by the timeout explains itself.
+		onOutput(`[lunit] running ${routing.runFiles?.length} tests as one Studio job: ${routing.chunkSize !== undefined ? '--chunk-size' : 'lunit.studio.chunkSize'} is ${chunkSize}. lunit.studio.liveSync.timeoutSeconds (${config.studio.liveSync.timeoutSeconds} s) bounds the whole run.\n`);
+	}
 	const outputs: string[] = [];
 	// One line for the whole run, not one per test: threads shared libraries
 	// started are not leaks (see the job's noteLibraryThread).
