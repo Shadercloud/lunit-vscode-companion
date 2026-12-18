@@ -10,7 +10,9 @@
  * continuously the whole time Studio is open, in Edit mode too -- which is
  * exactly what makes running tests without ever pressing Play possible.
  *
- * Protocol (127.0.0.1-only, see liveSyncBridge.ts):
+ * Protocol (loopback-only, see liveSyncBridge.ts). {baseUrl} is
+ * http://localhost:<port>: Studio 0.751 and newer refuses literal loopback
+ * IPs (127.0.0.1, [::1]), so the bridge listens on both and Studio resolves:
  *   POST {baseUrl}/register           <- what this window holds (studioRouting.ts StudioIdentity)
  *        Before the first poll, and whenever that changes. VS Code assigns
  *        each job to one window by session; only that window is handed it.
@@ -43,12 +45,23 @@ import { BUILD_STAMP_NAME } from './studioRouting';
 import { STALE_MARKER } from './resultProtocol';
 const TOOLBAR_ICON = 'rbxassetid://14098599607';
 /**
+ * Bump whenever an installed plugin must be replaced: on activation the
+ * extension rewrites a plugin file whose stamp is older (see
+ * studioRunner.ts, updateOutdatedStudioPlugin). Plugins from before 0.12.5
+ * carry no stamp and count as revision 0.
+ *   1: 0.12.5, connects to localhost (Studio 0.751 refuses 127.0.0.1).
+ */
+export const STUDIO_PLUGIN_REVISION = 1;
+/** The header line that carries the revision; parsed back by studioRunner.ts. */
+export const STUDIO_PLUGIN_REVISION_PREFIX = '-- lunit-plugin-revision: ';
+/**
  * `debug` (the `lunit.studio.debug` setting, baked in at install) shows the
  * bridge's status lines in Studio's Output: discovery, connecting, selecting.
  * Off, the bridge stays silent unless something goes wrong.
  */
 export function buildStudioPluginScript(port: number, debug = false): string {
 	return `--!strict
+${STUDIO_PLUGIN_REVISION_PREFIX}${STUDIO_PLUGIN_REVISION}
 -- Lunit Studio Bridge -- installed by the "Lunit: Install Roblox Studio
 -- Plugin" VS Code command. Safe to reinstall/overwrite at any time; re-run
 -- that command after updating the extension to pick up changes here.

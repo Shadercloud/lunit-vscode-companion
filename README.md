@@ -228,8 +228,9 @@ into one shared dev place), and the companion **Lunit Studio plugin** is install
 directly inside that already-open instance -- no new Studio process, and no Play mode required (plugins run
 continuously in Edit mode too, unlike ordinary Scripts). Install the plugin once via **Lunit: Install Roblox
 Studio Live-Sync Plugin** (copies a small script into Studio's Plugins folder; reopen Studio to load it —
-after that it polls automatically forever, nothing further to do). The plugin polls a local, 127.0.0.1-only
-HTTP server this extension starts (`lunit.studio.liveSync.port`, default 34873) — the same trust model
+after that it polls automatically forever, nothing further to do). The plugin polls a local, loopback-only
+HTTP server (127.0.0.1 and ::1; the plugin asks for `localhost`, since Studio 0.751 and newer refuses
+requests to a literal loopback IP) this extension starts (`lunit.studio.liveSync.port`, default 34873) — the same trust model
 `rojo serve` itself uses, no auth beyond "only this machine can reach it." Since discovery here can't assume
 any particular Rojo tree shape (it's *your* `default.project.json`, not one this extension controls), it
 searches the whole place once for a `RuntimeLib` module, an `"@rbxts"` scope folder's `lunit` child, and every

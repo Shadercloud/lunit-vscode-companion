@@ -46,6 +46,7 @@ import {
 	regenerateStudioFiles,
 	runViaStudio,
 	StudioLiveHooks,
+	updateOutdatedStudioPlugin,
 } from './studioRunner';
 
 interface TestMeta {
@@ -160,6 +161,26 @@ function reinstallPluginForDebug(): void {
 	);
 }
 
+/**
+ * An installed plugin from an older extension is rewritten on activation
+ * (studioPluginTemplate.ts STUDIO_PLUGIN_REVISION), so an update reaches it
+ * without the user running the install command. Studio keeps running the copy
+ * it loaded until it restarts or the plugin is reloaded.
+ */
+function updateOutdatedPlugin(): void {
+	const folder = vscode.workspace.workspaceFolders?.[0];
+	const studio = folder ? getConfig(folder, getStorageDir(folder)).studio : undefined;
+	const result = updateOutdatedStudioPlugin(studio?.liveSync.port ?? 34873, studio?.debug ?? false);
+	if ('error' in result) {
+		outputChannel.appendLine(`[lunit] could not update the Roblox Studio plugin: ${result.error}`);
+		return;
+	}
+	if (!result.updated) { return; }
+	const message = `Lunit: updated the Roblox Studio live-sync plugin at ${result.installedPath} for this version of the extension. Restart Roblox Studio (or reload the Lunit plugin) to use it.`;
+	outputChannel.appendLine(`[lunit] ${message.slice('Lunit: '.length)}`);
+	vscode.window.showInformationMessage(message);
+}
+
 const HAS_PROMPTED_PLUGIN_INSTALL_KEY = 'lunit.hasPromptedPluginInstall';
 
 /**
@@ -213,6 +234,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	liveSyncBridge.studioRunning = isRobloxStudioRunning;
 	liveSyncBridge.start();
 	context.subscriptions.push({ dispose: () => liveSyncBridge?.stop() });
+	updateOutdatedPlugin();
 
 	// A stable, version-independent path agents can invoke (see cliLauncher.ts).
 	const cliLauncherPath = writeCliLauncher(context.globalStorageUri.fsPath, context.extensionPath, (message) =>

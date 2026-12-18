@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.5
+
+### Fixed
+
+- **The Studio plugin reaches VS Code again on Roblox Studio 0.751 and newer.** Studio 0.751 refuses
+  HttpService requests to a literal private or loopback IP, so the plugin found no workspace and printed
+  `No compatible workspaces found on ports 34873–34892. Request to private/reserved IP addresses is not allowed`.
+  The plugin now connects to `http://localhost:<port>` instead of `http://127.0.0.1:<port>`. The bridge in
+  VS Code still listens on loopback only, now on both 127.0.0.1 and ::1 at the same port, since `localhost`
+  may resolve to either; without IPv6 it keeps working on 127.0.0.1 alone. A port whose ::1 side another
+  process holds counts as taken, and the window moves to the next port.
+- **An installed plugin is updated with the extension.** The plugin file now carries a revision stamp. On
+  activation, the extension rewrites an installed plugin older than its own, keeping the port and debug value
+  it was installed with, and says so. **Restart Studio** (or reload the Lunit plugin) to load it.
+- When Studio refuses the request on every port for this reason, the plugin says that it is out of date and
+  how to reinstall it (**Lunit: Install Roblox Studio Live-Sync Plugin**, then restart Studio), in place of the
+  bare engine error. It says so at startup too, without `lunit.studio.debug`.
+
 ## 0.12.4
 
 ### Fixed

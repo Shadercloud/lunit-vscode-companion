@@ -69,6 +69,9 @@ elseif scenario == 'quiet-startup' or scenario == 'debug-startup' then
 elseif scenario == 'remembered-unavailable' then
  savedSettings.LunitSelectedWorkspace = '/unavailable-project'
 end
+-- reserved-ip: Studio 0.751+ refuses the request itself (it raises, no
+-- response), as it does for a literal loopback IP.
+local RESERVED_IP_ERROR = 'HttpError: Request to private/reserved IP addresses is not allowed'
 local function signal()
  local callback
  return {Connect = function(_, fn) callback = fn end, fire = function() if callback then callback() end end}
@@ -136,6 +139,9 @@ function http:JSONEncode(value) return value end
 function http:UrlEncode(value) return value end
 function http:RequestAsync(request)
  table.insert(calls, request)
+ -- Studio 0.751+ refuses literal loopback IPs: every URL names localhost.
+ assert(request.Url:sub(1, 17) == 'http://localhost:', 'the plugin must reach VS Code by host name, not an IP: ' .. request.Url)
+ if scenario == 'reserved-ip' then error(RESERVED_IP_ERROR) end
  local port = tonumber(request.Url:match(':(%d+)/'))
  if request.Url:find('/info', 1, true) then
   if process.args[2] == 'slow-unused-ports' and port >= 34875 then task.wait(60) end
@@ -222,7 +228,8 @@ luau.load(fs.readFile(process.args[1]), {environment = environment, injectGlobal
 task.wait(0.02)
 assert(not widget.Enabled, 'startup discovery should not open the panel')
 assert(#calls == 20, 'startup must automatically discover windows')
-assert(find('DiscoveryStatus').Text:find('Looking for', 1, true))
+-- A refusal raises at once, so that discovery has already finished.
+assert(scenario == 'reserved-ip' or find('DiscoveryStatus').Text:find('Looking for', 1, true))
 if scenario == 'remembered-workspace' or scenario == 'remembered-unavailable' then
  local remembered = savedSettings.LunitSelectedWorkspace
  task.wait(1.8)
@@ -244,6 +251,18 @@ if scenario == 'quiet-startup' then
  assert(#prints == 0, 'without debug, a Refresh must print nothing')
  unloading()
  print('Quiet startup regression checks passed')
+ process.exit(0)
+end
+if scenario == 'reserved-ip' then
+ task.wait(0.3)
+ -- Even at startup without debug: no window can ever be reached this way.
+ assert(#warnings == 1, 'a refusal on every port must warn once: ' .. table.concat(warnings, '\n'))
+ assert(warnings[1]:find('out of date', 1, true) and warnings[1]:find('Install Roblox Studio Live-Sync Plugin', 1, true),
+  'the warning must say how to reinstall the plugin: ' .. warnings[1])
+ assert(warnings[1]:find('private/reserved IP', 1, true), 'the warning keeps the engine error')
+ assert(find('DiscoveryStatus').Text:find('blocked', 1, true), 'the panel must say Studio blocked the requests')
+ unloading()
+ print('Reserved IP regression checks passed')
  process.exit(0)
 end
 if scenario == 'debug-startup' then

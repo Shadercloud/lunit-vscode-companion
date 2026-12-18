@@ -151,8 +151,12 @@ local function refreshWorkspaces()
 	discoveryLabel.Text = "Looking for VS Code workspaces..."
 	debugPrint("[lunit] Looking for VS Code workspaces...")
 	local pending = math.min(${BRIDGE_PORT_COUNT}, 65536 - BASE_PORT)
+	local portCount = pending
 	local found = 0
 	local lastError = ""
+	-- Requests Studio itself refused because of the address (Studio 0.751+
+	-- refuses literal loopback IPs), not a missing server.
+	local blockedPorts = 0
 	local function finish(timedOut)
 		if not alive or generation ~= discoveryGeneration then return end
 		local automatic = startupAutoConnect
@@ -181,9 +185,16 @@ local function refreshWorkspaces()
 		if found == 0 then
 			discoveryLabel.Text = "No workspaces found. Open your project with the updated Lunit extension, then Refresh. See Output for details."
 			if timedOut and lastError == "" then lastError = "Discovery reached its time limit." end
+			if blockedPorts == portCount then
+				-- Every port was refused by Studio before any request was sent:
+				-- no VS Code window can ever be reached, so say so even at startup.
+				discoveryLabel.Text = "Roblox Studio blocked every request to VS Code. Reinstall the Lunit plugin: see Output."
+				warn("[lunit] Roblox Studio refused every request to the VS Code bridge on ports " .. tostring(BASE_PORT) .. "–" .. tostring(BASE_PORT + ${BRIDGE_PORT_COUNT - 1}) .. " (" .. lastError .. "). "
+					.. "The installed Lunit Studio plugin is out of date for this version of Studio. In VS Code, update the Lunit extension and run "
+					.. "\\"Lunit: Install Roblox Studio Live-Sync Plugin\\", then restart Studio.")
 			-- Startup discovery runs in every Studio window and Play copy, most with
 			-- no VS Code to find, so it only reports this in debug; a Refresh does.
-			if DEBUG or not automatic then
+			elseif DEBUG or not automatic then
 				warn("[lunit] No compatible workspaces found on ports " .. tostring(BASE_PORT) .. "–" .. tostring(BASE_PORT + ${BRIDGE_PORT_COUNT - 1}) .. ". " .. lastError)
 			end
 		else
@@ -195,7 +206,10 @@ local function refreshWorkspaces()
 	for candidate = BASE_PORT, math.min(65535, BASE_PORT + ${BRIDGE_PORT_COUNT - 1}) do
 		discoveryThreads[candidate] = task.defer(function()
 			local ok, failure = pcall(function()
-				local baseUrl = "http://127.0.0.1:" .. tostring(candidate)
+				-- A host name, never a literal IP: Studio 0.751 and newer refuses
+				-- requests to literal private or loopback addresses. VS Code
+				-- listens on both the IPv4 and the IPv6 loopback address.
+				local baseUrl = "http://localhost:" .. tostring(candidate)
 				local response = HttpService:RequestAsync({Url = baseUrl .. "/info", Method = "GET"})
 				if not alive or generation ~= discoveryGeneration then return end
 				if not response.Success then lastError = "HTTP " .. tostring(response.StatusCode); return end
@@ -211,7 +225,10 @@ local function refreshWorkspaces()
 				discoveryLabel.Text = "Looking for VS Code workspaces... " .. tostring(found) .. " found. You can connect now."
 			end)
 			if not alive or generation ~= discoveryGeneration then return end
-			if not ok then lastError = tostring(failure) end
+			if not ok then
+				lastError = tostring(failure)
+				if string.find(string.lower(lastError), "private/reserved ip", 1, true) then blockedPorts += 1 end
+			end
 			pending -= 1
 			if pending == 0 then finish(false) end
 		end)

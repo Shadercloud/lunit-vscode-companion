@@ -147,7 +147,7 @@ interface JobProgress {
 }
 
 /**
- * Local (127.0.0.1-only) HTTP server the companion Studio plugin
+ * Local (loopback-only: 127.0.0.1 and ::1) HTTP server the companion Studio plugin
  * (studioPluginTemplate.ts) polls for on-demand test-run jobs. Deliberately
  * plain Node `http`, no `vscode` dependency, so it's easy to reason about
  * and test in isolation.
@@ -168,6 +168,8 @@ export class LiveSyncBridge {
 	runHandler: CliRunHandler | undefined;
 
 	private server: http.Server | undefined;
+	/** The same bridge on ::1 (see listenOnLoopback6); undefined without IPv6. */
+	private server6: http.Server | undefined;
 	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 	private listenError: NodeJS.ErrnoException | undefined;
 	private lastPluginSeenAt = 0;
@@ -234,27 +236,60 @@ export class LiveSyncBridge {
 		}
 		const server = http.createServer((req, res) => this.handleRequest(req, res));
 		this.server = server;
-		server.on('listening', () => { this.listenError = undefined; });
+		server.on('listening', () => {
+			this.listenError = undefined;
+			this.listenOnLoopback6(server);
+		});
 		server.on('error', (err: NodeJS.ErrnoException) => {
 			if (this.server !== server) { return; }
-			if (err.code === 'EADDRINUSE' && this.workspaces && this.candidatePort < Math.min(65535, this.port + BRIDGE_PORT_COUNT - 1)) {
-				server.listen(++this.candidatePort, '127.0.0.1');
-				return;
-			}
-			const changed = this.listenError?.message !== err.message;
-			this.listenError = err;
-			if (err.code === 'EADDRINUSE' && this.retryDelayMs > 0 && !this.retryTimer) {
-				this.retryTimer = setTimeout(() => {
-					this.retryTimer = undefined;
-					this.candidatePort = this.port;
-					if (this.server === server) { server.listen(this.candidatePort, '127.0.0.1'); }
-				}, this.retryDelayMs);
-				this.retryTimer.unref();
-			}
-			if (changed) { this.onError?.(err); }
+			this.onListenError(server, err);
 		});
 		this.candidatePort = this.port;
 		server.listen(this.candidatePort, '127.0.0.1');
+	}
+
+	private onListenError(server: http.Server, err: NodeJS.ErrnoException): void {
+		if (err.code === 'EADDRINUSE' && this.workspaces && this.candidatePort < Math.min(65535, this.port + BRIDGE_PORT_COUNT - 1)) {
+			server.listen(++this.candidatePort, '127.0.0.1');
+			return;
+		}
+		const changed = this.listenError?.message !== err.message;
+		this.listenError = err;
+		if (err.code === 'EADDRINUSE' && this.retryDelayMs > 0 && !this.retryTimer) {
+			this.retryTimer = setTimeout(() => {
+				this.retryTimer = undefined;
+				this.candidatePort = this.port;
+				if (this.server === server) { server.listen(this.candidatePort, '127.0.0.1'); }
+			}, this.retryDelayMs);
+			this.retryTimer.unref();
+		}
+		if (changed) { this.onError?.(err); }
+	}
+
+	/**
+	 * The plugin connects to "localhost" (Studio 0.751 and newer refuses
+	 * literal loopback IPs), which may resolve to ::1 first, so the bridge
+	 * answers on ::1 too, on the 127.0.0.1 port. Loopback only, like IPv4.
+	 * The pair is one port: when another process holds ::1 on it, Studio could
+	 * reach that process instead, so a window that can move on does, as if
+	 * 127.0.0.1 were taken. Without IPv6 (or for the CLI's fixed port, when
+	 * ::1 is taken) 127.0.0.1 alone serves.
+	 */
+	private listenOnLoopback6(server: http.Server): void {
+		const address = server.address();
+		if (!address || typeof address === 'string') { return; }
+		const server6 = http.createServer((req, res) => this.handleRequest(req, res));
+		this.server6 = server6;
+		server6.on('error', (err: NodeJS.ErrnoException) => {
+			if (server6.listening || this.server6 !== server6) { return; }
+			this.server6 = undefined;
+			if (err.code !== 'EADDRINUSE' || !this.workspaces || this.server !== server) { return; }
+			server.closeAllConnections();
+			server.close(() => {
+				if (this.server === server) { this.onListenError(server, err); }
+			});
+		});
+		server6.listen(address.port, '::1');
 	}
 
 	stop(): void {
@@ -262,6 +297,8 @@ export class LiveSyncBridge {
 		this.retryTimer = undefined;
 		this.server?.close();
 		this.server = undefined;
+		this.server6?.close();
+		this.server6 = undefined;
 		this.listenError = undefined;
 		this.lastPluginSeenAt = 0;
 		this.studios.clear();

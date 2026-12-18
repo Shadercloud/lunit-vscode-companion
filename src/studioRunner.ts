@@ -15,7 +15,7 @@ import { chooseStudio, describeRouting, modulesForFiles, readLatestBuildStamp, w
 import { isRojoServeRunning } from './rojoDetect';
 import { describeToolFailure } from './toolDiagnostics';
 import { buildStudioProjectFile, parsePackageName } from './studioProjectTemplate';
-import { buildStudioPluginScript } from './studioPluginTemplate';
+import { buildStudioPluginScript, STUDIO_PLUGIN_REVISION, STUDIO_PLUGIN_REVISION_PREFIX } from './studioPluginTemplate';
 
 const RBXTS_INCLUDE_RELATIVE = path.join('node_modules', 'roblox-ts', 'include');
 const NODE_MODULES_RELATIVE = 'node_modules';
@@ -185,6 +185,40 @@ export function installStudioPlugin(port: number, debug = false): InstallPluginR
 	} catch (err) {
 		return { error: `Failed to write the plugin file: ${String(err)}` };
 	}
+}
+
+/** What an installed plugin file says about itself; revision 0 is a plugin from before the stamp. */
+export function readInstalledPluginSettings(text: string): { revision: number; port?: number; debug?: boolean } {
+	const revision = new RegExp(`^${STUDIO_PLUGIN_REVISION_PREFIX}(\\d+)\\s*$`, 'm').exec(text);
+	const port = /^local BASE_PORT = (\d+)\s*$/m.exec(text);
+	const debug = /^local DEBUG = (true|false)\s*$/m.exec(text);
+	return {
+		revision: revision ? Number(revision[1]) : 0,
+		port: port ? Number(port[1]) : undefined,
+		debug: debug ? debug[1] === 'true' : undefined,
+	};
+}
+
+export type PluginUpdateResult = { updated: false } | { updated: true; installedPath: string } | { error: string };
+
+/**
+ * Rewrites an installed plugin older than STUDIO_PLUGIN_REVISION, keeping the
+ * port and debug value it was installed with (the defaults apply only when it
+ * names none). Does nothing when no plugin is installed, or it is current.
+ */
+export function updateOutdatedStudioPlugin(defaultPort: number, defaultDebug = false): PluginUpdateResult {
+	const pluginsDir = getStudioPluginsDir();
+	if (!pluginsDir) { return { updated: false }; }
+	let text: string;
+	try {
+		text = fs.readFileSync(path.join(pluginsDir, PLUGIN_FILE_NAME), 'utf8');
+	} catch {
+		return { updated: false };
+	}
+	const installed = readInstalledPluginSettings(text);
+	if (installed.revision >= STUDIO_PLUGIN_REVISION) { return { updated: false }; }
+	const result = installStudioPlugin(installed.port ?? defaultPort, installed.debug ?? defaultDebug);
+	return 'error' in result ? result : { updated: true, installedPath: result.installedPath };
 }
 
 interface PackageJson {
