@@ -373,7 +373,8 @@ if it needs real Roblox Studio -- `game`, real `Instance`s, mounting a `@rbxts/r
 component -- and it's excluded from the **Run with Lune** profile entirely: never attempted, never shown as a
 failure there, not even offered for that profile on that item. `@Tag("Lune")` does the reverse for the rarer
 case of a test that should only run headlessly. No tag means it runs under both. Tags match
-case-insensitively.
+case-insensitively. `@Tag("Roblox")`, the name Lunit's own docs use for Roblox-only tests, means exactly the
+same as `@Tag("Studio")` everywhere.
 
 The rule is enforced at both ends:
 

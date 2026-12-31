@@ -7,7 +7,7 @@ import {
 	ModuleListing,
 	WorkerJobModule,
 } from './luneBlockProtocol';
-import { TestIdentity } from './runReport';
+import { tagSpellings, TestIdentity } from './runReport';
 
 /**
  * Turns the `--list` step's module listing (luneBlockProtocol.ts) plus the
@@ -91,7 +91,7 @@ export interface PlanOptions {
 	selection?: readonly TestIdentity[];
 	/** Slow-test rule; undefined runs slow tests too. */
 	slow?: SlowTestFilter;
-	/** Tests carrying this tag (class or method, case-insensitive) never run under this profile. */
+	/** Tests carrying this tag, or another spelling of it (class or method, case-insensitive), never run under this profile. */
 	excludedTag?: string;
 	dependencyGroups?: readonly (readonly string[])[];
 	isolation?: 'blocks' | 'single';
@@ -402,6 +402,8 @@ export function planLuneRun(options: PlanOptions): LunePlan {
 		}
 	}
 
+	const excludedTags = options.excludedTag === undefined ? [] : tagSpellings(options.excludedTag);
+
 	// 2. Per module: which tests the rules allow, narrowed to the selection.
 	const states = new Map<string, ModuleState>();
 	const inScope = (state: ModuleState) => options.selection === undefined || state.selected !== undefined;
@@ -414,7 +416,7 @@ export function planLuneRun(options: PlanOptions): LunePlan {
 		const state: ModuleState = {
 			module,
 			id: display(module.path),
-			classExcluded: hasTag(cls.tags, options.excludedTag),
+			classExcluded: hasAnyTag(cls.tags, excludedTags),
 			eligible: [],
 			selected: selectionByModule.get(module.path),
 			slowLeftOut: 0,
@@ -430,7 +432,7 @@ export function planLuneRun(options: PlanOptions): LunePlan {
 						markUnscheduled(
 							{ className: cls.className, methodName: method.name },
 							'skipped',
-							`the class is tagged "${options.excludedTag}" and does not run under this profile`,
+							`the class is tagged "${excludedTags.find((tag) => hasTag(cls.tags, tag))}" and does not run under this profile`,
 						);
 					}
 				}
@@ -441,13 +443,13 @@ export function planLuneRun(options: PlanOptions): LunePlan {
 		const allowed = options.slow?.allowed?.get(cls.className);
 		for (const method of tests) {
 			const considered = state.selected === undefined || state.selected.has(method.name);
-			if (hasTag(method.tags, options.excludedTag)) {
+			if (hasAnyTag(method.tags, excludedTags)) {
 				if (scoped && considered) {
 					state.excludedTests += 1;
 					markUnscheduled(
 						{ className: cls.className, methodName: method.name },
 						'skipped',
-						`the test is tagged "${options.excludedTag}" and does not run under this profile`,
+						`the test is tagged "${excludedTags.find((tag) => hasTag(method.tags, tag))}" and does not run under this profile`,
 					);
 				}
 				continue;

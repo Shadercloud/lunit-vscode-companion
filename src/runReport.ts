@@ -39,15 +39,25 @@ export interface Verdict {
 }
 
 /**
+ * Every spelling of a runtime tag. Lunit's own docs mark Roblox-only tests
+ * `@Tag("Roblox")`, so it means the same as `@Tag("Studio")` everywhere:
+ * here, in the Lune planner (luneBlocks.ts) and in the generated Luau
+ * (luauTestFilterTemplate.ts). Any other tag is only itself.
+ */
+export function tagSpellings(tag: string): readonly string[] {
+	return tag.toLowerCase() === 'studio' ? [tag, 'Roblox'] : [tag];
+}
+
+/**
  * Whether a test with these effective `@Tag`s (class-level + method-level,
- * case-insensitive) runs under the given profile: `@Tag("Studio")` means
- * "skip under Lune", `@Tag("Lune")` means "skip under Roblox Studio", no
+ * case-insensitive) runs under the given profile: `@Tag("Studio")` (or
+ * `@Tag("Roblox")`) means "skip under Lune", `@Tag("Lune")` means "skip under Roblox Studio", no
  * matching tag means "runs under both". See extension.ts for how this maps
  * onto VS Code's TestTags.
  */
 export function runsUnder(effectiveTags: readonly string[], via: RunVia): boolean {
 	const lower = effectiveTags.map((t) => t.toLowerCase());
-	return via === 'lune' ? !lower.includes('studio') : !lower.includes('lune');
+	return !tagSpellings(via === 'lune' ? 'Studio' : 'Lune').some((tag) => lower.includes(tag.toLowerCase()));
 }
 
 export const NO_RESULTS_MESSAGE =

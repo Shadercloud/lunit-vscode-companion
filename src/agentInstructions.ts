@@ -71,7 +71,8 @@ mounts a \`@rbxts/react\`/\`@rbxts/react-roblox\` component, creates real
 be skipped entirely under "Run with Lune" (never attempted, never shown as a
 failure there). Tag \`@Tag("Lune")\` for the rare test that should *only* run
 under Lune, excluding it from "Run in Roblox Studio". An untagged test runs
-under both. Don't leave a Studio-only test untagged expecting it to "skip
+under both. \`@Tag("Roblox")\`, the name Lunit's own docs use, means exactly the
+same as \`@Tag("Studio")\`. Don't leave a Studio-only test untagged expecting it to "skip
 gracefully" under Lune -- tag it, or it will either fail to load or (worse)
 partially execute against APIs that don't exist there.
 

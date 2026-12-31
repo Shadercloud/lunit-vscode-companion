@@ -99,3 +99,14 @@ test('Run with Lune (Full), or no slowTags, runs everything and passes no filter
 	assert.equal(slowTestFilterFor([], false, []), undefined);
 	assert.deepEqual(slowTestFilterFor(['Slow'], false, []), { tags: ['Slow'], allowed: undefined });
 });
+
+test('@Tag("Roblox") routes a test like @Tag("Studio"): Studio only, any case', () => {
+	const { runsUnder } = require('../out/runReport');
+	for (const tag of ['Roblox', 'roblox', 'Studio']) {
+		assert.equal(runsUnder([tag], 'lune'), false, tag);
+		assert.equal(runsUnder([tag], 'studio'), true, tag);
+	}
+	assert.equal(runsUnder(['Lune'], 'studio'), false);
+	assert.equal(runsUnder(['Lune'], 'lune'), true);
+	assert.equal(runsUnder(['RobloxApi'], 'lune'), true);
+});

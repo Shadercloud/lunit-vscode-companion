@@ -80,7 +80,8 @@ const profileRefs = new Map<RunProfileId, vscode.TestRunProfile>();
  *
  * A test/class is tagged based on `@Tag("Studio")` / `@Tag("Lune")` (see
  * discovery.ts, case-insensitive, class-level tags apply to every method in
- * the class): `@Tag("Studio")` means "skip under Lune", `@Tag("Lune")` means
+ * the class): `@Tag("Studio")` (or `@Tag("Roblox")`, the name Lunit's docs
+ * use) means "skip under Lune", `@Tag("Lune")` means
  * "skip under Roblox Studio", no matching tag means "runs under both".
  *
  * Slow tests (`lunit.lune.slowTags`) keep their profile tags on purpose: both

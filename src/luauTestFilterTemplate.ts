@@ -1,4 +1,4 @@
-import { TestIdentity } from './runReport';
+import { tagSpellings, TestIdentity } from './runReport';
 
 /**
  * Which tests a run asked for: class name -> the method names selected in it.
@@ -89,7 +89,9 @@ function luauSelection(selection: TestSelection | undefined): string {
  * - `lunitYieldBetweenClasses()`: for the Studio scripts, which have the
  *   engine's `task` library (the Lune runner never calls it).
  *
- * `excludedTag` undefined excludes nothing by tag (the package Lune runner).
+ * Every spelling of `excludedTag` counts (runReport.ts, tagSpellings: a
+ * "Roblox" tag is a "Studio" one). `excludedTag` undefined excludes nothing by
+ * tag (the package Lune runner).
  */
 export function buildLuauTestFilterHelpers(
 	excludedTag: string | undefined,
@@ -97,6 +99,7 @@ export function buildLuauTestFilterHelpers(
 	slow?: SlowTestFilter,
 ): string {
 	return `local LUNIT_EXCLUDED_TAG = ${excludedTag === undefined ? 'nil' : luauString(excludedTag)}
+local LUNIT_EXCLUDED_TAGS = ${luauStringList(excludedTag === undefined ? [] : tagSpellings(excludedTag))}
 local LUNIT_SELECTION = ${luauSelection(selection)}
 local LUNIT_SLOW_TAGS = ${luauStringList(slow?.tags ?? [])}
 local LUNIT_SLOW_ALLOWED = ${luauSelection(slow?.allowed)}
@@ -112,13 +115,20 @@ local function lunitHasTag(tags, tag)
 	return false
 end
 
+local function lunitHasExcludedTag(tags)
+	for _, tag in LUNIT_EXCLUDED_TAGS do
+		if lunitHasTag(tags, tag) then return true end
+	end
+	return false
+end
+
 -- roblox-ts compiles @Tag("Lune") class X {} to X = Tag("Lune")(X) or X.
 local function lunitSourceHasClassTag(source)
 	if type(source) ~= "string" then return false end
 	for args, className in source:gmatch('Tag%(([^%)]*)%)%(%s*([%w_]+)%s*%)') do
 		local tags = {}
 		for tag in args:gmatch('"([^"]*)"') do table.insert(tags, tag) end
-		if lunitHasTag(tags, LUNIT_EXCLUDED_TAG)
+		if lunitHasExcludedTag(tags)
 			and source:find(className .. '%s*=%s*Tag%([^%)]*%)%(%s*' .. className .. '%s*%)%s*or%s*' .. className) then
 			return true
 		end
@@ -146,7 +156,7 @@ end
 -- is dropped.
 local function lunitFilterClass(cls, className)
 	local classMetadata = cls["lunit:class"]
-	if classMetadata ~= nil and lunitHasTag(classMetadata.tags, LUNIT_EXCLUDED_TAG) then
+	if classMetadata ~= nil and lunitHasExcludedTag(classMetadata.tags) then
 		return false, true, 0, 0
 	end
 	local selected = LUNIT_SELECTION and LUNIT_SELECTION[className]
@@ -167,7 +177,7 @@ local function lunitFilterClass(cls, className)
 			if selected ~= nil and selected[name] then
 				anySelectedPresent = true
 			end
-			if lunitHasTag(method.options.tags, LUNIT_EXCLUDED_TAG) then
+			if lunitHasExcludedTag(method.options.tags) then
 				methods[name] = nil
 				tagged += 1
 			elseif (classIsSlow or lunitHasSlowTag(method.options.tags))

@@ -71,6 +71,7 @@ async function main() {
 		if (debugRun.error) throw debugRun.error;
 		if (debugRun.status !== 0) return debugRun.status ?? 1;
 		require('./slowFilter.cjs')(dir);
+		require('./robloxTag.cjs')(dir);
 		require('./studioTags.cjs')(dir);
 		await require('./studioGame.cjs')(dir);
 		await require('./luneGame.cjs')(dir);

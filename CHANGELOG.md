@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 ### Added
 
@@ -9,6 +9,10 @@
   (default `npx rbxtsc -p tsconfig.coverage.json`), which must use `@rbxts/lunit/transformer`
   (Lunit 4.3+). Each Lune worker adds its line counts to its block summary, and the extension adds them up.
   The profile appears in VS Code 1.88 and later.
+- **`@Tag("Roblox")` means the same as `@Tag("Studio")`.** Lunit's own docs mark Roblox-only tests with
+  `@Tag("Roblox")`, which the extension used to ignore. Such a class or test is now left out of the Lune
+  profiles and runs in Roblox Studio. If you already use a `Roblox` tag for something else, those tests stop
+  running under Lune.
 
 ## 0.12.5
 

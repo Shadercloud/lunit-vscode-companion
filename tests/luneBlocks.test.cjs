@@ -287,6 +287,20 @@ test("the profile's excluded tag leaves classes and methods out, counted for the
 	assert.equal(selected.counts.excludedClasses, 0);
 });
 
+test('a "Roblox" tag is left out exactly like a "Studio" one, on a class or a method', () => {
+	const modules = [
+		mod('out/t.test', 'T', [method('engine', { tags: ['roblox'] }), method('pure')]),
+		mod('out/u.test', 'U', [method('a')], { tags: ['Roblox'] }),
+	];
+	const plan = planLuneRun({ listing: listing(modules), excludedTag: 'Studio' });
+	assert.deepEqual(labels(plan), ['out/t.test']);
+	assert.deepEqual(specMethods(plan.blocks[0]), ['pure']);
+	assert.equal(plan.counts.excludedClasses, 1);
+	assert.equal(plan.counts.excludedTests, 1);
+	assert.match(unscheduledOf(plan, 'U', 'a').reason, /tagged "Roblox"/);
+	assert.match(unscheduledOf(plan, 'T', 'engine').reason, /tagged "Roblox"/);
+});
+
 test('@Only focuses a class in a run-all, and a selection decides for itself', () => {
 	const modules = [mod('out/f.test', 'F', [method('focused', { only: true }), method('other'), method('third')], { tags: ['Parallel'] })];
 	const all = planLuneRun({ listing: listing(modules) });
